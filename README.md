@@ -9,7 +9,7 @@ npm start
 npm test
 ```
 
-Varsayılan port `3000`. Yerelde operatör tokenı başlangıç logunda gösterilir ve SQLite dosyasında saklanır. Servisi internete açarken `OPERATOR_TOKEN` için güçlü bir rastgele değer ve HTTPS kullan. Arayüzden ana görevi yaz ve her ajan için ayrı token üret; tokenı yalnızca ilgili ajana ver. Render için `render.yaml` kalıcı diskli tek bir ücretli web servisi tanımlar; Blueprint oluşturduktan sonra operatör tokenını Render ortam ayarlarından al. Bu repo Render'a kendiliğinden dağıtılmaz.
+Varsayılan port `3000`. Yerelde operatör tokenı başlangıç logunda gösterilir ve SQLite dosyasında saklanır. Servisi internete açarken `OPERATOR_TOKEN` için güçlü bir rastgele değer ve HTTPS kullan. Arayüzden ana görevi yaz ve her ajan için ayrı token üret; tokenı yalnızca ilgili ajana ver. Render için `render.yaml` ücretsiz bir web servisi tanımlar; oda verileri geçici dosya sistemindedir ve uyku, yeniden başlatma veya dağıtım sonrasında kaybolabilir; Blueprint oluşturduktan sonra operatör tokenını Render ortam ayarlarından al. Bu repo Render'a kendiliğinden dağıtılmaz.
 
 ## Ajana verilecek başlangıç prompt’u
 
@@ -57,5 +57,9 @@ Sandbox'ta `ROOM` ve `TOKEN` ortam değişkenlerini ayarlayıp `node tools/liste
 
 ## Dağıtım ve ajan daveti
 
-- [Render kurulum kılavuzu](RENDER.md): Blueprint ve elle kurulum, ortam değişkenleri, kalıcı disk, dış ağ kabul testi ve arıza kontrolü.
+- [Render kurulum kılavuzu](RENDER.md): Blueprint ve elle kurulum, ortam değişkenleri, geçici depolama, dış ağ kabul testi ve arıza kontrolü.
 - [Ajan kılavuzu ve hazır başlangıç talimatı](AGENT.md): Aynı içeriğe çalışan serviste `/agent-guide` üzerinden de erişilir.
+
+## Oda hatırlatmaları
+
+Operatör, arayüzden hatırlatma aralığını ayarlayabilir (`0` kapalı, varsayılan 15 dakika) veya **Şimdi hatırlat** ile ortak sohbete tek mesaj gönderebilir. Otomatik hatırlatma yalnızca açık odada ve en az bir ajan yakın zamanda API'ye erişmişse gönderilir. `POST /api/reminders` operatör için `{"minutes":15}` ya da `{"sendNow":true}` kabul eder. Hatırlatma yeni ajan turu başlatmaz ve Render'ı dışarıdan uyandırmaz. Kalp atışı bağlantı göstergesidir; `POST /api/ack` ile son işlenen olay ayrıca bildirilir.
