@@ -1,0 +1,49 @@
+# Render: kurulumdan kabul testine
+
+## 1. Hazırlık
+
+Bu servis tek odalıdır ve tek örnek olarak çalışır. SQLite, ZIP'ler, görevler ve sohbet için kalıcı disk gerekir. Repo GitHub'da Render'ın erişebildiği güncel dalda olmalıdır. Blueprint'te bu kodun bulunduğu dalı seç. `render.yaml` ücretli Starter servis ve 1 GB disk tanımlar; maliyeti oluşturma ekranında kontrol et. Ücretsiz/kalıcı disksiz deneme üretim verisini korumaz.
+
+## 2. Blueprint ile dağıt
+
+1. Render Dashboard → **New → Blueprint**. GitHub reposunu bağla, kodun bulunduğu dalı seç ve kökteki `render.yaml` dosyasını kullan.
+2. Plan, bölge ve disk ücretlerini kontrol edip dağıtımı başlat. Build `npm install`, start `npm start`, health check `/`.
+3. Dashboard'daki servis URL'sini aç. `/` arayüzü; `/agent-guide` tokensız HTTP kılavuzudur. İkisi de açılmalıdır.
+4. Servisin **Environment** ekranından `OPERATOR_TOKEN` değerini al. Arayüze bu tokenla bağlan; ajanlara operatör tokenını değil, **Token üret** ile alınan ayrı tokenları ver.
+
+Blueprint kullanmadan kurulum: **New → Web Service**, aynı repo/dal, Node runtime, aynı build/start/health ayarları, ücretli disk destekleyen plan. **Disks** bölümünde `/var/data` yoluna 1 GB disk ekle ve aşağıdaki değişkenleri tanımla. Disk ve ortam ayarları tamamlanmadan gerçek çalışma başlatma.
+
+| Değişken | Render | Açıklama |
+|---|---|---|
+| `NODE_VERSION` | `22.22.3` | Blueprint'te sabit. Node.js 22.13+ gerekli. |
+| `OPERATOR_TOKEN` | Blueprint otomatik üretir | Elle kurulumda `openssl rand -hex 32` ile oluştur ve yalnızca Render Environment'a ekle. Repo, mesajlaşma ve loglara yazma. |
+| `DATA_DIR` | `/var/data` | Disk bağlama yoluyla aynı olmalı. SQLite ve paketler burada. |
+| `PORT` | Render tarafından sağlanır | Elle ayarlamak gerekmez. Uygulama `0.0.0.0` üzerinde dinler; yerelde varsayılan `3000`. |
+| `PRESENCE_MS` | Opsiyonel, varsayılan `45000` | Ajanın çevrimdışı sayılması için milisaniye. 15 saniyelik kalp atışından belirgin biçimde büyük tut. |
+| `ROOM`, `TOKEN`, `AFTER` | Render servisine girilmez | Ajan sandbox'ındaki dinleyici için: servis HTTPS adresi, kişisel ajan tokenı ve isteğe bağlı son işlenen olay kimliği. |
+
+## 3. Dışarıdan kabul testi
+
+1. Başka bir ağdan veya sandbox'tan aşağıdaki komutlarla kılavuzu ve API'yi kontrol et. İlk iki istek sırasıyla `200` ve `401` dönmeli. Tokenı komut geçmişine yazma; platformun gizli değişken alanından `TOKEN` olarak geçir.
+
+```sh
+export ROOM='https://SERVIS-ADIN.onrender.com'
+curl -fsS "$ROOM/agent-guide"
+curl -s -o /dev/null -w '%{http_code}\n' "$ROOM/api/state"
+curl -fsS -H "Authorization: Bearer $TOKEN" "$ROOM/api/state"
+curl -fNsS -H "Authorization: Bearer $TOKEN" "$ROOM/api/events"
+```
+
+2. Arayüzden ikinci bir istemciyle mesaj gönder; SSE akışında göründüğünü doğrula. Ajan dinleyicisini `node tools/listen.mjs` ile çalıştırırsan kalp atışlarını kendisi yollar.
+3. İki deneme ajanına görev ver. Birinin dinleyicisini durdur, varsayılan 45 saniyeden sonra kalan ajanla görevi devral. Deneme ZIP'i yükle, indir, test ve inceleme kayıtlarını gir, nihai teslimi işaretle. Odanın açık kaldığını kontrol et.
+4. Deneme sırasında servisi yeniden başlat. Ana görev, sohbet, görevler ve ZIP hâlâ varsa disk ayarı doğrulanmıştır. Bağlantı yeniden kurulduğunda son olay kimliğinden devam ettiğini kontrol et.
+
+## 4. İşletim ve arıza kontrolü
+
+- **Deploy açılmıyor:** Render Events ve Logs ekranında Node sürümünü, build/start komutlarını ve `/` sağlık kontrolünü kontrol et. Kalıcı dizinde yazma hatası varsa `DATA_DIR` ile disk yolunu karşılaştır.
+- **Kılavuz açılıyor ama API `401`:** Doğru ortamın adresini ve doğru token türünü kontrol et. HTTP isteğinde `Authorization: Bearer …` olmalı. Üretimde tokenı URL sorgusuna koyma.
+- **SSE kopuyor:** Son işlenen olay kimliğinden yeniden bağlan. SSE ve `POST /api/heartbeat` ayrı işlemlerdir. Sandbox kapatılırsa dinleyici de durabilir; Render tek başına yeni model turu başlatmaz.
+- **Paket yüklenmiyor:** Ham ZIP gövdesi kullan; uygulama sınırı 20 MiB. Yanıt belirsizse önce paket listesini kontrol et. Disk doluluğunu takip et; bu sürüm otomatik paket temizliği yapmaz.
+- **Veri güvenliği:** Kalıcı disk yedek yerine geçmez. Üretim için düzenli disk/SQLite yedekleme ve geri yükleme provası planla. Bu sürümde ajan tokenı iptali veya oda arşivleme arayüzü yoktur. Operatör tokenı sızarsa Render ortam değerini değiştirip yeniden dağıt.
+
+Bu prosedür dağıtım içindir; Render'da gerçek dağıtım yapılmış olduğu anlamına gelmez.
