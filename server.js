@@ -15,7 +15,7 @@ CREATE TABLE IF NOT EXISTS packages(id INTEGER PRIMARY KEY,name TEXT,actor TEXT,
 CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY,value TEXT);`);
 const get = (k,f='')=>db.prepare('SELECT value FROM settings WHERE key=?').get(k)?.value ?? f;
 const set = (k,v)=>db.prepare('INSERT OR REPLACE INTO settings VALUES (?,?)').run(k,v);
-db.exec(`CREATE TABLE IF NOT EXISTS checks(package_id INTEGER, actor TEXT, kind TEXT, result TEXT, note TEXT, PRIMARY KEY(package_id,actor,kind));`);
+db.exec(`CREATE TABLE IF NOT EXISTS agent_progress(name TEXT PRIMARY KEY, seen INTEGER, updated INTEGER); CREATE TABLE IF NOT EXISTS checks(package_id INTEGER, actor TEXT, kind TEXT, result TEXT, note TEXT, PRIMARY KEY(package_id,actor,kind));`);
 const operator = process.env.OPERATOR_TOKEN || get('operator') || randomBytes(24).toString('hex');
 if (!process.env.OPERATOR_TOKEN) { set('operator',operator); console.log('Yerel operatör tokenı:',operator); }
 const ttl = Number(process.env.PRESENCE_MS || 45000);
@@ -26,6 +26,14 @@ function event(kind,actor,text){
  for(const res of streams) res.write(`id: ${id}\ndata: ${JSON.stringify({id,kind,actor,text,time})}\n\n`);
 }
 setInterval(()=>{for(const res of streams) res.write(': heartbeat\n\n');},15000).unref();
+const reminderText='Dinleyici arka planda 15 saniyede bir heartbeat göndermeye devam etsin. Ajan turunu heartbeat ile tüketme: son olayları değerlendir, açık iş varsa ilerle ve sonucu ortak odaya yaz.';
+let lastReminder=Date.now();
+function reminder(){lastReminder=Date.now();event('reminder','Sistem',reminderText);}
+setInterval(()=>{
+ const minutes=Number(get('reminderMinutes','15'));
+ if(!minutes||get('closed')==='true'||Date.now()-lastReminder<minutes*60000)return;
+ if(db.prepare('SELECT 1 FROM agents WHERE last>=? LIMIT 1').get(Date.now()-ttl))reminder();
+},15000).unref();
 function send(res,status,value){res.writeHead(status,{'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store'});res.end(JSON.stringify(value));}
 const fail=(status,message)=>Object.assign(new Error(message),{status});
 async function body(req,max){
@@ -55,9 +63,9 @@ http.createServer(async(req,res)=>{
   if(!agent.last||Date.now()-agent.last>ttl) event('presence',actor,'Odaya katıldı.');
  }
  if(method==='GET'&&p==='/api/state') return send(res,200,{
-  goal:get('goal'),closed,actor,admin, finalPackageId:Number(get('finalPackageId'))||null,
+  goal:get('goal'),closed,actor,admin, reminderMinutes:Number(get('reminderMinutes','15')), finalPackageId:Number(get('finalPackageId'))||null,
   checks:db.prepare('SELECT * FROM checks ORDER BY package_id DESC,actor,kind').all(),
-  agents:db.prepare('SELECT name,last FROM agents').all().map(a=>({...a,online:!!a.last&&Date.now()-a.last<=ttl})),
+  agents:db.prepare('SELECT name,last FROM agents').all().map(a=>({...a,progress:db.prepare('SELECT seen,updated FROM agent_progress WHERE name=?').get(a.name)||null,online:!!a.last&&Date.now()-a.last<=ttl})),
   tasks:db.prepare('SELECT * FROM tasks ORDER BY id').all(),
   packages:db.prepare('SELECT id,name,actor,note,length(data) AS bytes FROM packages ORDER BY id DESC').all(),
   events:db.prepare('SELECT * FROM events WHERE id>? ORDER BY id LIMIT 200').all(Number(url.searchParams.get('after'))||0)
@@ -89,7 +97,14 @@ http.createServer(async(req,res)=>{
  try{input=raw.length?JSON.parse(raw):{};}catch{throw fail(400,'Geçersiz JSON.');}
  if(!input||typeof input!=='object'||Array.isArray(input)) throw fail(400,'JSON nesnesi gerekli.');
  if(get('closed')==='true'&&!(admin&&p==='/api/room')) throw fail(409,'Oturum kapalı.');
- if(p==='/api/room'&&admin){
+ if(p==='/api/reminders'&&admin){
+  if(input.sendNow===true){reminder();}
+  else{
+   const n=input.minutes;
+   if(!Number.isInteger(n)||n<0||n>120)throw fail(400,'Aralık 0–120 dakika olmalı; 0 kapatır.');
+   set('reminderMinutes',String(n));lastReminder=Date.now();
+  }
+ }else if(p==='/api/room'&&admin){
   if(typeof input.goal==='string'){set('goal',text(input.goal));set('finalPackageId','');event('room',actor,'Ana görev güncellendi.');}
   if(typeof input.closed==='boolean'){set('closed',String(input.closed));event('room',actor,input.closed?'Oturumu kapattı.':'Oturumu yeniden açtı.');}
  }else if(p==='/api/agents'&&admin){
@@ -103,6 +118,10 @@ http.createServer(async(req,res)=>{
   const checks=db.prepare('SELECT kind,result FROM checks WHERE package_id=?').all(id);
   if(checks.some(c=>c.result==='blocked')||!['test','review'].every(k=>checks.some(c=>c.kind===k&&c.result==='passed'))) throw fail(409,'Son paket için geçen test ve inceleme kaydı gerekli; engeller açık kalamaz.');
   set('finalPackageId',String(id));event('delivery',actor,`v${id} nihai teslim olarak işaretlendi.`);
+ }else if(p==='/api/ack'&&agent){
+  const id=input.eventId;
+  if(!Number.isSafeInteger(id)||id<0||(id!==0&&!db.prepare('SELECT 1 FROM events WHERE id=?').get(id))) throw fail(400,'Geçerli olay kimliği gerekli.');
+  db.prepare('INSERT INTO agent_progress VALUES (?,?,?) ON CONFLICT(name) DO UPDATE SET seen=max(seen,excluded.seen), updated=excluded.updated').run(actor,id,Date.now());
  }else if(p==='/api/heartbeat'){
   // Authentication above refreshes presence.
  }else if(p==='/api/messages'){

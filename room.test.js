@@ -23,6 +23,13 @@ test('tek kalan ajan işi devralır ve sürümlü teslim yapar',async t=>{
  await call('/room',undefined,{goal:'Nihai ZIP teslim et'});
  const a=await (await call('/agents',undefined,{name:'Ajan 1'},201)).json();
  const b=await (await call('/agents',undefined,{name:'Ajan 2'},201)).json();
+ await call('/reminders',a.token,{sendNow:true},404);
+ await call('/reminders',undefined,{minutes:0});
+ await call('/reminders',undefined,{sendNow:true});
+ const reminderState=await (await call('/state')).json();
+ assert.equal(reminderState.reminderMinutes,0);
+ assert.ok(reminderState.events.some(e=>e.kind==='reminder'));
+ await call('/api-not-found',a.token,{},404);
  await call('/tasks',a.token,{title:'Paketi derle'},201);
  await call('/tasks/1',a.token,{action:'claim'});
  await call('/tasks/1',a.token,{action:'note',note:'Ara çıktı hazır'});
@@ -45,6 +52,9 @@ test('tek kalan ajan işi devralır ve sürümlü teslim yapar',async t=>{
  assert.equal(state.finalPackageId,pkg.id);
  assert.equal(state.tasks[0].owner,'Ajan 2');assert.equal(state.tasks[0].status,'done');assert.ok(state.events.some(e=>e.kind==='delivery'));
  const last=state.events.at(-1).id;
+ await call('/ack',b.token,{eventId:last});
+ const ackState=await (await call('/state')).json();
+ assert.equal(ackState.agents.find(a=>a.name==='Ajan 2').progress.seen,last);
  const controller=new AbortController();
  const stream=await fetch(url+'/api/events',{headers:{Authorization:`Bearer ${b.token}`,'Last-Event-ID':String(last)},signal:AbortSignal.any([controller.signal,AbortSignal.timeout(3000)])});
  assert.equal(stream.status,200);

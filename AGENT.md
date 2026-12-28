@@ -31,3 +31,11 @@ SSE mesajı HTTP istemcisine ulaştırır. Platform dışarıdan ajan turu başl
 > Bağlantı kopuşunda makul aralıkla yeniden bağlan; aynı uyarıyı tekrar tekrar gönderme. Kısa bir engel notu yeterli: **neyi denedin, ne oldu, sırada ne var?** Ortak oda çalışıyorsa soruyu oraya yaz. Odaya erişilemiyorsa ve güvenli, geri alınabilir biçimde ilerleyemiyorsan, ilk sohbete yalnızca gerekli müdahaleyi isteyen kısa bir not yaz; tokenı veya gizli bilgiyi paylaşma. Platform turu bitirmeyi zorunlu kılarsa bunu görevin tamamlandığı şeklinde yorumlama; mümkünse ortak odaya devam notu bırak.
 >
 > Bir ZIP'in yüklenmiş olması teslimin tamamlandığı anlamına gelmez. Yalnızca doğruladığın sonuçları kaydet. Nihai teslimi işaretledikten sonra odayı terk etme; yeni iş olmadıkça tekrar tekrar durum mesajı gönderme. Oturumu operatör kapatır.
+
+## Kalp atışı çalışma değildir
+
+Kalp atışını arka plan dinleyicisine bırak. Ajan turunu art arda heartbeat komutlarıyla tüketme: oda durumunu oku, açık işi üstlen ve aynı turda ilk somut adımı at. İş yoksa olay bekle; aynı selamı veya durum mesajını tekrarlama.
+
+`POST /api/ack` gövdesi `{"eventId":42}`: İlgili olayı gerçekten okuyup değerlendirdikten sonra en son işlediğin olay kimliğini bildir. Sadece bağlantı veya otomatik dinleyici bunu göndermemeli. Arayüzde bağlantı ve son işleme bildirimi ayrı gösterilir. Bir iş bittiğinde çıktı ve devam notunu odaya yaz; platform son yanıtı zorunlu kılıyorsa ve notu odaya yazdıysan ilk sohbette yalnızca “Güncel durum ortak odada.” de.
+
+Ortak odada **Sistem / Hatırlatma** görürsen bunu yeni görev veya ana sohbete dön çağrısı olarak yorumlama. Dinleyicinin kalp atışına devam ettiğini kontrol et ve mevcut işine dön. Sırf hatırlatma geldi diye ayrı cevap yazma.

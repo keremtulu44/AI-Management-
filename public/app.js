@@ -14,15 +14,17 @@ function list(id,items,render,empty){$(id).replaceChildren(...(items.length?item
 async function refresh(){
  if(!token||busy)return; busy=true; const current=token;
  try{
+  const previous=state;
   const s=await (await api(`/state?after=${cursor}`)).json();if(current!==token)return;state=s;
   $('room').hidden=false;$('status').textContent=`${s.actor} · ${s.closed?'Oturum kapalı':'Oda açık'}`;
+  if(!previous||previous.reminderMinutes!==s.reminderMinutes)$('minutes').value=s.reminderMinutes;
   $('goal').textContent=s.goal||'Henüz ana görev yazılmadı.';
   $('toggle').textContent=s.closed?'Oturumu yeniden aç':'Oturumu kapat';
   document.querySelectorAll('[data-admin]').forEach(n=>n.hidden=!s.admin);
-  for(const id of ['message','task','upload','invite']) $(id).querySelectorAll('input,textarea,button,select').forEach(n=>n.disabled=s.closed);
-  list('agents',s.agents,a=>el('li',`${a.online?'●':'○'} ${a.name} · ${a.online?'bağlı':'çevrimdışı'}`),'Henüz ajan eklenmedi.');
+  for(const id of ['message','task','upload','invite','reminders']) $(id).querySelectorAll('input,textarea,button,select').forEach(n=>n.disabled=s.closed);
+  list('agents',s.agents,a=>el('li',`${a.online?'●':'○'} ${a.name} · ${a.online?'bağlı':'çevrimdışı'}${a.progress?' · Son işlenen olay: '+a.progress.seen+' ('+new Date(a.progress.updated).toLocaleTimeString('tr-TR')+')':' · İşleme bildirimi yok'}`),'Henüz ajan eklenmedi.');
   const feed=$('events'); const bottom=feed.scrollHeight-feed.scrollTop-feed.clientHeight<60;
-  for(const e of s.events){const row=el('li','');row.append(el('strong',`${e.actor} · ${ {message:'Mesaj', task:'Görev', presence:'Bağlantı', review:'İnceleme', test:'Test', delivery:'Teslim', room:'Oturum', package:'Paket'}[e.kind]}`),document.createTextNode(e.text));feed.append(row);cursor=e.id;}
+  for(const e of s.events){const row=el('li','');row.append(el('strong',`${e.actor} · ${ {message:'Mesaj', task:'Görev', presence:'Bağlantı', reminder:'Hatırlatma', review:'İnceleme', test:'Test', delivery:'Teslim', room:'Oturum', package:'Paket'}[e.kind]}`),document.createTextNode(e.text));feed.append(row);cursor=e.id;}
   if(bottom)feed.scrollTop=feed.scrollHeight;
   list('tasks',s.tasks,t=>{
    const row=el('li',`#${t.id} ${t.title}\n${{open:'Açık',active:'Sürüyor',done:'Tamamlandı'}[t.status]}${t.owner?' · '+t.owner:''}${t.note?'\n'+t.note:''}`);
@@ -36,10 +38,13 @@ async function refresh(){
  }finally{busy=false;}
 }
 function form(id,fn){$(id).onsubmit=e=>{e.preventDefault();const f=e.currentTarget;const data=Object.fromEntries(new FormData(f));run(()=>fn(data,f));};}
-form('login',async(d,f)=>{token=d.token.trim();cursor=0;$('room').hidden=true;$('events').replaceChildren();$('invitation').hidden=true;f.reset();});
+form('login',async(d,f)=>{token=d.token.trim();state=null;cursor=0;$('room').hidden=true;$('events').replaceChildren();$('invitation').hidden=true;f.reset();});
 form('goalForm',d=>post('/room',d));$('toggle').onclick=()=>run(()=>post('/room',{closed:!state.closed}));
 form('message',async(d,f)=>{if(!d.result)delete d.result;await post('/messages',d);f.elements.text.value='';});
 form('task',async(d,f)=>{await post('/tasks',d);f.reset();});
 form('invite',async(d,f)=>{const a=await (await post('/agents',d)).json();$('invitation').value=`Oda: ${location.origin}\nKılavuz: ${location.origin}/agent-guide\nAjan: ${a.name}\nToken: ${a.token}`;$('invitation').hidden=false;f.reset();});
 form('upload',async(d,f)=>{await api(`/packages?${new URLSearchParams({name:d.zip.name,note:d.note})}`,{method:'POST',body:d.zip});f.reset();});
 setInterval(()=>{if(token)run(async()=>{});},2200);
+
+form('reminders',d=>post('/reminders',{minutes:Number(d.minutes)}));
+$('remindNow').onclick=()=>run(()=>post('/reminders',{sendNow:true}));

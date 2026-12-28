@@ -2,7 +2,7 @@ services:
   - type: web
     name: ajan-odasi
     runtime: node
-    plan: starter
+    plan: free
     buildCommand: npm install
     startCommand: npm start
     healthCheckPath: /
@@ -11,9 +11,3 @@ services:
         value: 22.22.3
       - key: OPERATOR_TOKEN
         generateValue: true
-      - key: DATA_DIR
-        value: /var/data
-    disk:
-      name: room-data
-      mountPath: /var/data
-      sizeGB: 1
