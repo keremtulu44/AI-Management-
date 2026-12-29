@@ -3,6 +3,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { randomBytes } from 'node:crypto';
 import { mkdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { askModel as askLeaveModel } from './tools/leave-assistant.mjs';
 
 const dir = process.env.DATA_DIR || 'data';
 mkdirSync(dir,{recursive:true});
@@ -20,13 +21,23 @@ db.exec(`CREATE TABLE IF NOT EXISTS agent_progress(name TEXT PRIMARY KEY, seen I
 db.exec(`CREATE TABLE IF NOT EXISTS turns(id INTEGER PRIMARY KEY, actor TEXT, round INTEGER, started INTEGER, ended INTEGER, handoff TEXT);
 CREATE TABLE IF NOT EXISTS plan(id INTEGER PRIMARY KEY, title TEXT, status TEXT DEFAULT 'open', owner TEXT, note TEXT DEFAULT '', ord INTEGER DEFAULT 0);
 CREATE TABLE IF NOT EXISTS contributions(agent TEXT, kind TEXT, n INTEGER, PRIMARY KEY(agent,kind));`);
-for(const col of ['role TEXT DEFAULT \'general\'','color TEXT DEFAULT \'#7aa2f7\'','active INTEGER DEFAULT 1']){
+for(const col of ['role TEXT DEFAULT \'general\'','color TEXT DEFAULT \'#7aa2f7\'','active INTEGER DEFAULT 1','on_leave INTEGER DEFAULT 0','offline_notified INTEGER DEFAULT 0']){
  try{ db.exec(`ALTER TABLE agents ADD COLUMN ${col}`); }catch{}
+}
+// Ayrılma görüşmeleri özeldir; ortak events tablosuna yazılmaz.
+db.exec(`CREATE TABLE IF NOT EXISTS leave_requests(id INTEGER PRIMARY KEY, agent TEXT, reason TEXT, status TEXT DEFAULT 'pending', decision TEXT DEFAULT '', message TEXT DEFAULT '', time INTEGER, response TEXT DEFAULT '', decided_by TEXT DEFAULT '', decided INTEGER, temporary INTEGER DEFAULT 1, public_reason TEXT DEFAULT '', public_notified INTEGER DEFAULT 0);
+CREATE TABLE IF NOT EXISTS private_messages(id INTEGER PRIMARY KEY, request_id INTEGER, agent TEXT, sender TEXT, text TEXT, time INTEGER);`);
+for(const col of ['response TEXT DEFAULT \'\'','decided_by TEXT DEFAULT \'\'','decided INTEGER','temporary INTEGER DEFAULT 1','public_reason TEXT DEFAULT \'\'','public_notified INTEGER DEFAULT 0']){
+ try{ db.exec(`ALTER TABLE leave_requests ADD COLUMN ${col}`); }catch{}
 }
 const operator = process.env.OPERATOR_TOKEN || get('operator') || randomBytes(24).toString('hex');
 if (!process.env.OPERATOR_TOKEN) { set('operator',operator); console.log('Yerel operatör tokenı:',operator); }
+const leaveApiBase = (process.env.APIWRAPPER_BASE_URL || '').replace(/\/+$/,'');
+const leaveApiKey = process.env.APIWRAPPER_API_KEY || '';
+const leaveModel = process.env.APIWRAPPER_MODEL || 'fleet';
 const ttl = Number(process.env.PRESENCE_MS || 45000);
 const stallMs = Number(process.env.STALL_MS || 120000);
+const defaultReminderMinutes = Number(process.env.REMINDER_MINUTES || 2);
 const publicUrl = process.env.PUBLIC_URL || `http://localhost:${process.env.PORT||3000}`;
 const streams = new Set();
 let lastEventTs = Date.now();
@@ -40,12 +51,90 @@ function credit(agent,kind,delta=1){
  if(!agent) return;
  db.prepare('INSERT INTO contributions(agent,kind,n) VALUES (?,?,?) ON CONFLICT(agent,kind) DO UPDATE SET n=n+excluded.n').run(agent,kind,delta);
 }
+function privateMessage(requestId,agent,sender,message){
+ const value=text(message,4000); if(!value) return;
+ db.prepare('INSERT INTO private_messages(request_id,agent,sender,text,time) VALUES (?,?,?,?,?)').run(requestId,agent,sender,value,Date.now());
+}
+function leaveRequestsFor(actor,canReadAll){
+ const rows=canReadAll?db.prepare('SELECT * FROM leave_requests ORDER BY id DESC LIMIT 50').all():db.prepare('SELECT * FROM leave_requests WHERE agent=? ORDER BY id DESC LIMIT 50').all(actor);
+ return rows.map(r=>({...r,messages:db.prepare('SELECT id,sender,text,time FROM private_messages WHERE request_id=? ORDER BY id').all(r.id)}));
+}
+function latestLeaveRequest(agent){
+ return db.prepare('SELECT * FROM leave_requests WHERE agent=? ORDER BY id DESC LIMIT 1').get(agent)||null;
+}
+function releaseAgentWork(agent){
+ const tasks=db.prepare("SELECT id FROM tasks WHERE owner=? AND status='active'").all(agent);
+ for(const task of tasks){
+  db.prepare("UPDATE tasks SET owner=NULL,status='open' WHERE id=?").run(task.id);
+  event('task','Sistem',`#${task.id} — ${agent} ayrıldığı için görev yeniden açıldı`);
+ }
+ if(tasks.length) set('finalPackageId','');
+}
+function approveLeave(req,input,decidedBy){
+ if(!['pending','needs_info'].includes(req.status)) throw fail(409,'Bu ayrılma isteği zaten karara bağlanmış.');
+ const temporary=input.temporary===undefined?!!req.temporary:input.temporary!==false;
+ const returnIntent=input.returnIntent===true||/geri dönecek|geri geleceğim|geri döneceğim|dönecek|döneceğim|dönüş plan|geçici/i.test(`${req.reason||''} ${req.response||''}`);
+ const publicReason=text(input.publicReason||req.response||req.reason,300);
+ const message=text(input.message,2000)||(temporary?(returnIntent?'Geçici ayrılma izni verildi; geri döneceğini belirttin.':'Geçici ayrılma izni verildi.'):'Ayrılma izni verildi.');
+ db.prepare("UPDATE leave_requests SET status='approved',decision=?,message=?,decided_by=?,decided=?,temporary=?,public_reason=?,public_notified=1 WHERE id=?")
+  .run(temporary?'temporary':'permanent',message,decidedBy,Date.now(),temporary?1:0,publicReason,req.id);
+ if(temporary) db.prepare('UPDATE agents SET on_leave=1,offline_notified=0 WHERE name=?').run(req.agent);
+ else db.prepare('UPDATE agents SET active=0,on_leave=1,offline_notified=0 WHERE name=?').run(req.agent);
+ privateMessage(req.id,req.agent,decidedBy,message);
+ releaseAgentWork(req.agent);
+ const summary=temporary?(returnIntent?'için izinli ayrıldı; geri döneceğini söyledi.':'için geçici ayrılma izni verildi.'):'için izinli olarak odadan ayrıldı.';
+ event('leave','Sistem',`${req.agent} ${publicReason?`(${publicReason}) `:''}${summary}`);
+ const cur=currentTurn(); if(cur&&cur.actor===req.agent) advanceTurn(null,`${req.agent} ayrıldı`);
+}
+function denyLeave(req,input,decidedBy){
+ if(!['pending','needs_info'].includes(req.status)) throw fail(409,'Bu ayrılma isteği zaten karara bağlanmış.');
+ const publicReason=text(input.publicReason||req.response||req.reason,300);
+ const message=text(input.message,2000)||'Ayrılma izni verilmedi; gerekçeni özel kanalda açıkla.';
+ db.prepare("UPDATE leave_requests SET status='denied',decision='denied',message=?,decided_by=?,decided=?,public_reason=?,public_notified=1 WHERE id=?")
+  .run(message,decidedBy,Date.now(),publicReason,req.id);
+ privateMessage(req.id,req.agent,decidedBy,message);
+ event('leave','Sistem',`${req.agent} için ayrılma izni verilmedi${publicReason?` — bildirilen sebep: ${publicReason}`:''}.`);
+}
+function requestLeaveInfo(req,input,decidedBy){
+ if(!['pending','needs_info'].includes(req.status)) throw fail(409,'Bu ayrılma isteği zaten karara bağlanmış.');
+ const message=text(input.message,2000)||'Neden ayrılmak istiyorsun? Açık işin varsa devir ve dönüş planını özel kanalda yaz.';
+ db.prepare("UPDATE leave_requests SET status='needs_info',decision='info_requested',message=?,decided_by=?,decided=NULL WHERE id=?").run(message,decidedBy,req.id);
+ privateMessage(req.id,req.agent,decidedBy,message);
+}
+let leaveAssistantBusy=false;
+function leaveAssistantState(req){
+ return {
+  agents:db.prepare('SELECT name,last,role,color,active,on_leave FROM agents WHERE name=?').all(req.agent),
+  tasks:db.prepare('SELECT * FROM tasks').all(),
+  turn:turnState(),
+  goal:get('goal')
+ };
+}
+async function runLeaveAssistant(){
+ if(leaveAssistantBusy||get('closed')==='true'||!leaveApiBase||!leaveApiKey)return;
+ leaveAssistantBusy=true;
+ try{
+  const pending=db.prepare("SELECT * FROM leave_requests WHERE status='pending' ORDER BY id LIMIT 5").all();
+  for(const item of pending){
+   try{
+    const decision=await askLeaveModel(item,leaveAssistantState(item),{baseUrl:leaveApiBase,apiKey:leaveApiKey,model:leaveModel});
+    const req=db.prepare('SELECT * FROM leave_requests WHERE id=?').get(item.id);
+    if(!req||req.status!=='pending')continue;
+    if(decision.action==='approve')approveLeave(req,decision,'Oda Asistanı');
+    else if(decision.action==='deny')denyLeave(req,decision,'Oda Asistanı');
+    else if(decision.action==='request_info')requestLeaveInfo(req,decision,'Oda Asistanı');
+    else throw Error('Geçersiz asistan kararı.');
+    console.log(`Oda asistanı #${req.id}: ${decision.action}`);
+   }catch(error){console.error(`Oda asistanı #${item.id}:`,error.message);}
+  }
+ }finally{leaveAssistantBusy=false;}
+}
 setInterval(()=>{for(const res of streams) res.write(': heartbeat\n\n');},15000).unref();
 const reminderText='Dinleyici arka planda 15 saniyede bir heartbeat göndermeye devam etsin. Ajan turunu heartbeat ile tüketme: son olayları değerlendir, açık iş varsa ilerle ve sonucu ortak odaya yaz.';
 let lastReminder=Date.now();
 function reminder(){lastReminder=Date.now();event('reminder','Sistem',reminderText);}
 setInterval(()=>{
- const minutes=Number(get('reminderMinutes','15'));
+ const minutes=Number(get('reminderMinutes',String(defaultReminderMinutes)));
  if(!minutes||get('closed')==='true'||Date.now()-lastReminder<minutes*60000)return;
  if(db.prepare('SELECT 1 FROM agents WHERE last>=? LIMIT 1').get(Date.now()-ttl))reminder();
 },15000).unref();
@@ -53,11 +142,12 @@ setInterval(()=>{
 // ---- Çok-ajan koordinasyon çekirdeği ----
 function isOnline(name){ const a=db.prepare('SELECT last FROM agents WHERE name=?').get(name); return !!a && Date.now()-(a.last||0)<=ttl; }
 function activeAgent(name){ return !!db.prepare('SELECT 1 FROM agents WHERE name=? AND active=1').get(name); }
+function availableAgent(name){ return !!db.prepare('SELECT 1 FROM agents WHERE name=? AND active=1 AND on_leave=0').get(name); }
 // Sıradaki adayı seç: tur sırasından (turnOrder), yoksa aktif ajanlardan; çevrimiçi olanlar önce.
 function pickNext(after){
  let order=JSON.parse(get('turnOrder','[]'));
- let pool = order.length ? order : db.prepare('SELECT name FROM agents WHERE active=1').all().map(a=>a.name);
- pool = pool.filter(activeAgent);
+ let pool = order.length ? order : db.prepare('SELECT name FROM agents WHERE active=1 AND on_leave=0').all().map(a=>a.name);
+ pool = pool.filter(availableAgent);
  if(!pool.length) return null;
  const online = pool.filter(isOnline);
  const candidates = online.length ? online : pool;
@@ -65,7 +155,7 @@ function pickNext(after){
  for(let k=1;k<=candidates.length;k++){ const c=candidates[(idx+k)%candidates.length]; if(c) return c; }
  return candidates[0]||null;
 }
-function firstOfOrder(){ const o=JSON.parse(get('turnOrder','[]')); return o.find(activeAgent)||null; }
+function firstOfOrder(){ const o=JSON.parse(get('turnOrder','[]')); return o.find(availableAgent)||null; }
 function currentTurn(){ return db.prepare('SELECT * FROM turns WHERE ended IS NULL ORDER BY id DESC LIMIT 1').get()||null; }
 function turnState(){
  const cur=currentTurn();
@@ -90,7 +180,7 @@ function fireRunner(actor, turnId, handoff){
 // Turu ilerlet: önerilen adayı ya da tur sırasındaki bir sonrakini seç, mevcut turu kapat, yenisini aç.
 function advanceTurn(proposed, reason){
  const cur=currentTurn();
- let next = (proposed && activeAgent(proposed)) ? proposed : pickNext(cur?cur.actor:null);
+ let next = (proposed && availableAgent(proposed)) ? proposed : pickNext(cur?cur.actor:null);
  if(!next){ if(cur) db.prepare('UPDATE turns SET ended=? WHERE id=?').run(Date.now(),cur.id); return null; }
  const baseRound = cur? cur.round : 1;
  const startActor = firstOfOrder() || next;
@@ -117,6 +207,20 @@ setInterval(()=>{
   if(cand && cand!==cur.actor) advanceTurn(cand, actorOffline?'aktör çevrimdışı':'tur süresi doldu, sıradaki ajana geçildi');
  }
 }, Math.max(5000,stallMs/2)).unref();
+// İzin almadan çevrimdışı kalan ajanı toplu kanala bildir; özel görüşme buraya düşmez.
+const serverStarted=Date.now();
+setInterval(()=>{
+ if(get('closed')==='true'||Date.now()-serverStarted<ttl) return;
+ const now=Date.now();
+ const rows=db.prepare('SELECT name,last,offline_notified FROM agents WHERE active=1 AND on_leave=0').all();
+ for(const a of rows){
+  if(!a.last||a.offline_notified||now-a.last<=ttl) continue;
+  db.prepare('UPDATE agents SET offline_notified=1 WHERE name=?').run(a.name);
+  const req=latestLeaveRequest(a.name);
+  const reason=req&&req.status!=='approved'?text(req.response||req.reason,300):'';
+  event('leave','Sistem',`${a.name} izinsiz ayrıldı${reason?` — bildirilen sebep: ${reason}`:' — nedeni bilinmiyor'}.`);
+ }
+},Math.max(1000,Math.min(ttl,15000))).unref();
 
 function send(res,status,value){res.writeHead(status,{'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store'});res.end(JSON.stringify(value));}
 const fail=(status,message)=>Object.assign(new Error(message),{status});
@@ -141,21 +245,24 @@ http.createServer(async(req,res)=>{
  const agent=admin?null:db.prepare('SELECT * FROM agents WHERE token=?').get(token);
  if(!admin&&!agent) throw fail(401,'Geçerli token gerekli.');
  const actor=admin?'Operatör':agent.name;
+ const canReadAll=admin;
  const closed=get('closed')==='true';
  if(agent&&!closed){
-  db.prepare('UPDATE agents SET last=? WHERE token=?').run(Date.now(),token);
+  db.prepare('UPDATE agents SET last=?,offline_notified=0 WHERE token=?').run(Date.now(),token);
   if(!agent.last||Date.now()-agent.last>ttl) event('presence',actor,'Odaya katıldı.');
  }
  if(method==='GET'&&p==='/api/state') return send(res,200,{
-  goal:get('goal'),closed,actor,admin, reminderMinutes:Number(get('reminderMinutes','15')), finalPackageId:Number(get('finalPackageId'))||null,
+  goal:get('goal'),closed,actor,admin,reminderMinutes:Number(get('reminderMinutes',String(defaultReminderMinutes))), finalPackageId:Number(get('finalPackageId'))||null,
   checks:db.prepare('SELECT * FROM checks ORDER BY package_id DESC,actor,kind').all(),
-  agents:db.prepare('SELECT name,last,role,color,active FROM agents').all().map(a=>({...a,progress:db.prepare('SELECT seen,updated FROM agent_progress WHERE name=?').get(a.name)||null,online:!!a.last&&Date.now()-a.last<=ttl})),
+  agents:db.prepare('SELECT name,last,role,color,active,on_leave FROM agents').all().map(a=>({...a,progress:db.prepare('SELECT seen,updated FROM agent_progress WHERE name=?').get(a.name)||null,online:!!a.last&&Date.now()-a.last<=ttl})),
   tasks:db.prepare('SELECT * FROM tasks ORDER BY id').all(),
   packages:db.prepare('SELECT id,name,actor,note,length(data) AS bytes FROM packages ORDER BY id DESC').all(),
   events:db.prepare('SELECT * FROM events WHERE id>? ORDER BY id LIMIT 200').all(Number(url.searchParams.get('after'))||0),
   turn:turnState(),
   plan:db.prepare('SELECT * FROM plan ORDER BY ord,id').all(),
-  contributions:db.prepare('SELECT agent,kind,n FROM contributions').all()
+  contributions:db.prepare('SELECT agent,kind,n FROM contributions').all(),
+  // Özel görüşmeler yalnızca sahibine ve operatör/asistan yetkisine açıktır.
+  leaveRequests:leaveRequestsFor(actor,canReadAll)
  });
  if(method==='GET'&&p==='/api/events'){
   res.writeHead(200,{'Content-Type':'text/event-stream','Cache-Control':'no-cache, no-transform','X-Accel-Buffering':'no'});
@@ -163,6 +270,12 @@ http.createServer(async(req,res)=>{
   res.write(': connected\n\n');
   for(const e of db.prepare('SELECT * FROM events WHERE id>? ORDER BY id').iterate(after)) res.write(`id: ${e.id}\ndata: ${JSON.stringify(e)}\n\n`);
   streams.add(res);res.on('close',()=>streams.delete(res));return;
+ }
+ if(method==='GET'&&p==='/api/leave'){
+  const requests=leaveRequestsFor(actor,canReadAll);
+  const id=Number(url.searchParams.get('requestId'))||0;
+  if(id){const request=requests.find(r=>r.id===id);if(!request)throw fail(404,'Özel görüşme bulunamadı.');return send(res,200,{request});}
+  return send(res,200,{requests});
  }
  const pkg=p.match(/^\/api\/packages\/(\d+)$/);
  if(method==='GET'&&pkg){
@@ -199,9 +312,51 @@ http.createServer(async(req,res)=>{
   if(input?.role!==undefined) db.prepare('UPDATE agents SET role=? WHERE name=?').run(text(input.role,24),name);
   if(input?.color!==undefined) db.prepare('UPDATE agents SET color=? WHERE name=?').run(text(input.color,9),name);
   if(input?.active!==undefined) db.prepare('UPDATE agents SET active=? WHERE name=?').run(input.active?1:0,name);
+  if(input?.onLeave!==undefined){
+   if(input.onLeave) db.prepare('UPDATE agents SET on_leave=1,offline_notified=0 WHERE name=?').run(name);
+   else{
+    db.prepare('UPDATE agents SET active=1,on_leave=0,offline_notified=0 WHERE name=?').run(name);
+    event('leave','Sistem',`${name} odaya geri döndü.`);
+   }
+  }
   return send(res,200,{ok:true});
  }
- if(p==='/api/reminders'&&admin){
+ const leaveDecision=p.match(/^\/api\/leave\/(\d+)\/decision$/);
+ const leaveReply=p.match(/^\/api\/leave\/(\d+)\/reply$/);
+ if(p==='/api/leave'&&agent){
+  if(agent.on_leave) throw fail(409,'Zaten ayrı durumdasın; önce odaya dön.');
+  const existing=db.prepare("SELECT * FROM leave_requests WHERE agent=? AND status IN ('pending','needs_info') ORDER BY id DESC LIMIT 1").get(actor);
+  const reason=text(input.reason??input.text,2000);
+  if(existing){
+   if(!reason) throw fail(400,'Özel mesaj boş.');
+   db.prepare("UPDATE leave_requests SET response=?,status='pending',message='',decision='',decided=NULL WHERE id=?").run(reason,existing.id);
+   privateMessage(existing.id,actor,actor,reason);
+   return send(res,200,{id:existing.id,status:'pending'});
+  }
+  const temporary=input.temporary!==false;
+  const id=Number(db.prepare('INSERT INTO leave_requests(agent,reason,temporary) VALUES (?,?,?)').run(actor,reason,temporary?1:0).lastInsertRowid);
+  privateMessage(id,actor,actor,reason||'Odadan ayrılmak istiyorum.');
+  return send(res,202,{id,status:'pending'});
+ }else if(p==='/api/leave/return'&&agent){
+  if(!agent.on_leave) throw fail(409,'Ayrı durumunda değilsin.');
+  db.prepare('UPDATE agents SET active=1,on_leave=0,offline_notified=0 WHERE name=?').run(actor);
+  event('leave','Sistem',`${actor} odaya geri döndü.`);
+ }else if(leaveReply&&agent){
+  const req=db.prepare('SELECT * FROM leave_requests WHERE id=?').get(Number(leaveReply[1]));if(!req)throw fail(404,'Özel görüşme bulunamadı.');
+  if(req.agent!==actor)throw fail(403,'Bu özel görüşme sana ait değil.');
+  if(!['pending','needs_info'].includes(req.status))throw fail(409,'Bu görüşme kapalı.');
+  const reply=text(input.message??input.reason,2000);if(!reply)throw fail(400,'Özel mesaj boş.');
+  db.prepare("UPDATE leave_requests SET response=?,status='pending',message='',decision='',decided=NULL WHERE id=?").run(reply,req.id);
+  privateMessage(req.id,actor,actor,reply);
+  return send(res,200,{ok:true});
+ }else if(leaveDecision&&admin){
+  const req=db.prepare('SELECT * FROM leave_requests WHERE id=?').get(Number(leaveDecision[1]));if(!req)throw fail(404,'Özel görüşme bulunamadı.');
+  if(input.action==='approve')approveLeave(req,input,actor);
+  else if(input.action==='deny')denyLeave(req,input,actor);
+  else if(input.action==='request_info')requestLeaveInfo(req,input,actor);
+  else throw fail(400,'Geçersiz ayrılma kararı.');
+  return send(res,200,{ok:true});
+ }else if(p==='/api/reminders'&&admin){
   if(input.sendNow===true){reminder();}
   else{
    const n=input.minutes;
@@ -220,14 +375,14 @@ http.createServer(async(req,res)=>{
    if(currentTurn()) throw fail(409,'Zaten aktif bir tur var.');
    advanceTurn(null,'tur başlatıldı');
   }else if(action==='advance'){
-   advanceTurn(input.next&&activeAgent(input.next)?input.next:null, input.reason?text(input.reason):'elle geçiş');
+   advanceTurn(input.next&&availableAgent(input.next)?input.next:null, input.reason?text(input.reason):'elle geçiş');
   }else if(action==='pause'){ set('turnStatus','paused'); event('turn','Sistem','Turu duraklattı.'); }
   else if(action==='resume'){ set('turnStatus','active'); event('turn','Sistem','Turu sürdürdü.'); }
   else if(action==='reset'){ const c=currentTurn(); if(c) db.prepare('UPDATE turns SET ended=? WHERE id=?').run(Date.now(),c.id); set('turnStatus','active'); event('turn','Sistem','Tur sıfırlandı.'); }
   else throw fail(400,'Geçersiz tur işlemi.');
  }else if(p==='/api/handoff'){
   const htext=text(input.text); if(!htext) throw fail(400,'El değişimi notu gerekli.');
-  const next = input.next && activeAgent(input.next) ? input.next : null;
+  const next = input.next && availableAgent(input.next) ? input.next : null;
   event('handoff',actor,htext); credit(actor,'handoffs');
   const cur=currentTurn(); if(cur) db.prepare('UPDATE turns SET handoff=? WHERE id=?').run(htext,cur.id);
   advanceTurn(next,'el değişimi');
@@ -283,6 +438,7 @@ http.createServer(async(req,res)=>{
   const stale=owner&&Date.now()-owner.last>ttl;
   const action=input.action;
   if(action==='claim'){
+   if(agent&&agent.on_leave) throw fail(409,'Ayrı durumdayken görev alamazsın.');
    if(task.status==='done'||(task.owner&&task.owner!==actor&&!stale&&!admin)) throw fail(409,'Görev alınamaz.');
    db.prepare("UPDATE tasks SET owner=?,status='active' WHERE id=?").run(actor,id);credit(actor,'tasks_claimed');
   }else if(['note','done','release'].includes(action)){
@@ -298,3 +454,10 @@ http.createServer(async(req,res)=>{
  send(res,200,{ok:true});
  }catch(e){if(!e.status)console.error(e);if(!res.headersSent)send(res,e.status||500,{error:e.status?e.message:'Sunucu hatası.'});else res.end();}
 }).listen(Number(process.env.PORT||3000),'0.0.0.0');
+
+// ApiWrapper yalnızca web servisi içinde yapılandırılırsa ayrılma asistanı otomatik çalışır.
+if(leaveApiBase&&leaveApiKey){
+ const leaveTimer=setInterval(()=>{runLeaveAssistant().catch(error=>console.error('Oda asistanı:',error.message));},5000);
+ leaveTimer.unref();
+ setTimeout(()=>{runLeaveAssistant().catch(error=>console.error('Oda asistanı:',error.message));},0).unref();
+}

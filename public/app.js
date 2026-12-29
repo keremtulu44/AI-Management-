@@ -11,7 +11,7 @@ function el(tag,value){const node=document.createElement(tag);node.textContent=v
 function button(label,fn){const b=el('button',label);b.type='button';b.onclick=()=>run(fn);return b;}
 async function run(fn){try{await fn();await refresh();}catch(e){$('status').textContent=e.message;}}
 function list(id,items,render,empty){$(id).replaceChildren(...(items.length?items.map(render):[el('li',empty)]));}
-const KIND={message:'Mesaj',task:'Görev',presence:'Bağlantı',reminder:'Hatırlatma',review:'İnceleme',test:'Test',delivery:'Teslim',room:'Oturum',package:'Paket',turn:'Tur',handoff:'El değişimi',plan:'Plan'};
+const KIND={message:'Mesaj',task:'Görev',presence:'Bağlantı',reminder:'Hatırlatma',review:'İnceleme',test:'Test',delivery:'Teslim',room:'Oturum',package:'Paket',turn:'Tur',handoff:'El değişimi',plan:'Plan',leave:'Ayrılış'};
 const CONTRIB_LABEL={messages:'mesaj',tasks_claimed:'üstlenilen görev',tasks_done:'tamamlanan görev',packages:'paket',tests:'test',reviews:'inceleme',deliveries:'teslim',handoffs:'el değişimi'};
 async function refresh(){
  if(!token||busy)return; busy=true; const current=token;
@@ -23,7 +23,9 @@ async function refresh(){
   $('goal').textContent=s.goal||'Henüz ana görev yazılmadı.';
   $('toggle').textContent=s.closed?'Oturumu yeniden aç':'Oturumu kapat';
   document.querySelectorAll('[data-admin]').forEach(n=>n.hidden=!s.admin);
-  for(const id of ['message','handoff','planAdd','task','upload','invite','reminders']) $(id).querySelectorAll('input,textarea,button,select').forEach(n=>n.disabled=s.closed);
+  for(const id of ['message','handoff','leaveRequest','planAdd','task','upload','invite','reminders']) $(id).querySelectorAll('input,textarea,button,select').forEach(n=>n.disabled=s.closed);
+  const currentAgent=s.agents.find(a=>a.name===s.actor);
+  $('leaveRequest').hidden=s.admin||!!currentAgent?.on_leave;
   // --- Tur bandı ---
   const t=s.turn||{current:null,order:[],round:1,status:'active',suggestedNext:null};
   $('turnBanner').hidden=false;
@@ -38,17 +40,33 @@ async function refresh(){
    const row=el('li','');row.className='agent-card'+(a.active?'':' inactive');
    const dot=el('span',a.online?'●':'○');dot.className='dot '+(a.online?'on':'off');dot.style.color=a.color||'#7aa2f7';
    const name=el('strong',a.name);
-   const meta=el('span',`${a.role||'general'} · ${a.online?'bağlı':'çevrimdışı'}${a.active?'':' · pasif'}${a.progress?' · son olay '+a.progress.seen+' ('+new Date(a.progress.updated).toLocaleTimeString('tr-TR')+')':''}`);
+   const meta=el('span',`${a.role||'general'} · ${a.online?'bağlı':'çevrimdışı'}${a.active?'':' · pasif'}${a.on_leave?' · ayrı':''}${a.progress?' · son olay '+a.progress.seen+' ('+new Date(a.progress.updated).toLocaleTimeString('tr-TR')+')':''}`);
    meta.className='meta';
    row.append(dot,name,meta);
    if(s.admin&&!s.closed){
     row.append(button(a.active?'Pasife al':'Aktif et',()=>post(`/agents/${encodeURIComponent(a.name)}`,{active:!a.active})));
+    if(a.on_leave)row.append(button('Odaya dön',()=>post(`/agents/${encodeURIComponent(a.name)}`,{onLeave:false})));
     row.append(button('Rol değiştir',async()=>{const r=prompt('Rol',a.role||'general');if(r?.trim())await post(`/agents/${encodeURIComponent(a.name)}`,{role:r.trim()});}));
+   }else if(!s.closed&&a.name===s.actor&&a.on_leave){
+    row.append(button('Odaya dön',()=>post('/leave/return',{})));
    }
    return row;
   },'Henüz ajan eklenmedi.');
+  // --- Özel ayrılma görüşmeleri (state zaten yalnızca yetkili kayıtları döndürür) ---
+  const leaveStatus={pending:'Bekliyor',needs_info:'Özel açıklama bekleniyor',approved:'İzin verildi',denied:'Reddedildi'};
+  list('leaveRequests',s.leaveRequests||[],r=>{
+   const row=el('li','leave-request');
+   row.append(el('strong',`#${r.id} · ${r.agent} · ${leaveStatus[r.status]||r.status}`));
+   for(const m of r.messages||[])row.append(el('div',`${m.sender}: ${m.text}`));
+   if(r.public_reason)row.append(el('div',`Toplu özet: ${r.public_reason}`));
+   if(s.admin&&!s.closed&&['pending','needs_info'].includes(r.status)){
+    const decide=(action,temporary=true)=>async()=>{const publicReason=prompt('Toplu kanalda yazılacak kısa sebep',r.response||r.reason||'');if(publicReason===null)return;await post(`/leave/${r.id}/decision`,{action,temporary,message:'',publicReason});};
+    row.append(button('Geçici izin ver',decide('approve',true)),button('Kalıcı izin ver',decide('approve',false)),button('Reddet',decide('deny')),button('Özel soru sor',()=>post(`/leave/${r.id}/decision`,{action:'request_info',message:''})));
+   }
+   return row;
+  },'Özel ayrılma görüşmesi yok.');
   // --- Tur sırası ---
-  const order=t.order.length?t.order:s.agents.filter(a=>a.active).map(a=>a.name);
+  const order=t.order.length?t.order:s.agents.filter(a=>a.active&&!a.on_leave).map(a=>a.name);
   list('turnOrder',order,(name,i)=>{
    const row=el('li',`${i+1}. ${name}${t.current&&t.current.actor===name?' ← şu an':''}`);
    if(s.admin&&!s.closed){
@@ -67,7 +85,7 @@ async function refresh(){
   if(bottom)feed.scrollTop=feed.scrollHeight;
   // --- El değişimi hedefi ---
   const hn=$('handoffNext');const chosen=hn.value;
-  hn.replaceChildren(new Option('Otomatik (sıradaki)',''),...s.agents.filter(a=>a.active).map(a=>new Option(a.name,a.name)));
+  hn.replaceChildren(new Option('Otomatik (sıradaki)',''),...s.agents.filter(a=>a.active&&!a.on_leave).map(a=>new Option(a.name,a.name)));
   if([...hn.options].some(o=>o.value===chosen))hn.value=chosen;
   // --- Plan ---
   list('plan',s.plan,p=>{
@@ -105,6 +123,7 @@ form('login',async(d,f)=>{token=d.token.trim();state=null;cursor=0;$('room').hid
 form('goalForm',d=>post('/room',d));$('toggle').onclick=()=>run(()=>post('/room',{closed:!state.closed}));
 form('message',async(d,f)=>{if(!d.result)delete d.result;await post('/messages',d);f.elements.text.value='';});
 form('handoff',async(d,f)=>{if(!d.next)delete d.next;await post('/handoff',d);f.reset();});
+form('leaveRequest',async(d,f)=>{await post('/leave',{reason:d.reason,temporary:true});f.reset();});
 form('planAdd',async(d,f)=>{await post('/plan',{action:'add',title:d.title});f.reset();});
 form('task',async(d,f)=>{await post('/tasks',d);f.reset();});
 form('invite',async(d,f)=>{const a=await (await post('/agents',d)).json();$('invitation').value=`Oda: ${location.origin}\nKılavuz: ${location.origin}/agent-guide\nAjan: ${a.name}\nToken: ${a.token}`;$('invitation').hidden=false;f.reset();});
