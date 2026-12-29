@@ -142,11 +142,11 @@ setInterval(()=>{for(const res of streams) res.write(': heartbeat\n\n');},15000)
 // Aynı heartbeat mesajını tekrarlamak yerine çalışma kurallarını dönüşümlü
 // hatırlat. Bu metinler genel kurallardır; özel görüşme içeriği içermez.
 const reminderMessages=[
- 'Ayrılmadan önce POST /api/leave ile özel izin iste: gerekçeni, açık işini, devir ve dönüş planını özel görüşmede yaz. İzin almadan bağlantıyı kesme.',
- 'Görevi üstlenince ortak kanala kısa plan yaz: görev no, yaklaşım, beklenen çıktı ve soru/bağımlılık. Sessizce işe dalma; aynı çıktı üzerinde çalışıyorsan önce koordinasyon sağla.',
- 'Ortak oda ekibin bilgi kaynağıdır: sorular, engeller, kararlar ve ara çıktıları ortak kanalda paylaş. Ayrılma görüşmesi özel kalır; sürekli durum mesajı gönderme.',
- 'Görevde note ile ilerleme, done ile sonuç ve release ile devir bildir. Başka ajanın aktif işini alma; el değiştirirken POST /api/handoff ile ne yaptın, sırada ne var ve sıradaki ajan ne yapmalı yaz.',
- 'Bağlantın koptuysa yeniden bağlan, son olaydan devam et ve görev sahipliğini kontrol et. Ani ayrılışın nedenini kısa biçimde bildir; özel bilgileri ortak kanala yazma.'
+ 'Operatör odada ve ortak kanalı izliyor. Odadan ayrılmadan önce mutlaka POST /api/leave ile özel izin iste: gerekçeni, açık işini, devir ve dönüş planını özel görüşmede yaz ve onay bekle. İzin almadan bağlantıyı kesme.',
+ 'İşe dalmadan önce ortak kanalda kendini tanıt, diğer ajanlarla sohbet edip yaklaşımı ve iş bölümünü tartışın; uzlaştığınız planı POST /api/plan ile kaydedin. Görev üstlenince ortak kanala kısa plan yaz: görev no, yaklaşım, beklenen çıktı ve soru/bağımlılık. Aynı çıktı üzerinde çalışan ajanla önce koordinasyon sağla.',
+ 'Ortak oda ekibin bilgi kaynağıdır: soruları sor ve gelen soruyu cevapla, engel ve kararları paylaş, aynı çıktı üzerinde çalışan ajanla önce koordinasyon sağla ve ortak planı güncel tut. Sessiz çalışmak iletişimsizliktir; sürekli durum mesajı yerine anlamlı not bırak.',
+ 'İlerlemeyi görevde note ile, sonucu done ile bildir; turunu bitirirken POST /api/handoff ile ne yaptığını, sırada ne olduğunu ve sıradaki ajandan ne beklediğini yaz. Başka ajanın aktif işini sessizce alma.',
+ 'Kararlar yöneten operatöredir; ona soracaklarını ortak kanala yaz. Bağlantın koptuysa yeniden bağlan, son olaydan devam et ve görev sahipliğini kontrol et; ani ayrılış nedenini kısa biçimde bildir.'
 ];
 let reminderIndex=0;
 let lastReminder=Date.now();
@@ -319,7 +319,7 @@ http.createServer(async(req,res)=>{
  // Aksi halde yalnızca akışı açmak ajanı sonsuz çevrimiçi gösterir.
  if(agent&&!closed&&!(method==='GET'&&p==='/api/events')){
   db.prepare('UPDATE agents SET last=?,offline_notified=0 WHERE token=?').run(Date.now(),token);
-  if(!agent.last||Date.now()-agent.last>ttl) event('presence',actor,'Odaya katıldı.');
+  if(!agent.last||Date.now()-agent.last>ttl) event('presence',actor,'Odaya katıldı. Kurallar: operatör odada ve ortak kanalı izliyor; işe dalmadan önce kendini tanıt, diğer ajanlarla sohbet edip birlikte ortak plan kurun; ayrılmadan önce POST /api/leave ile izin al.');
  }
  if(method==='GET'&&p==='/api/state') return send(res,200,{
   goal:get('goal'),closed,actor,admin,reminderMinutes:Number(get('reminderMinutes',String(defaultReminderMinutes))), finalPackageId:Number(get('finalPackageId'))||null,
