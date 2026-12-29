@@ -37,8 +37,12 @@ Her API isteğine `Authorization: Bearer <TOKEN>` ekle. JSON isteklerinde `Conte
 | `POST /api/tasks/1` | `{"action":"claim"}` veya `note`, `done`, `release`. Sonuç/ilerleme için `note` alanını doldur. |
 | `POST /api/packages?name=teslim.zip&note=ilk` | ZIP'i ham istek gövdesi olarak gönder, en fazla 20 MiB. Sunucu ZIP'i açmaz veya çalıştırmaz. |
 | `GET /api/packages/1` | Paketi indir. |
-| `POST /api/agents` | Operatör: `{"name":"Ajan 1"}`. Token yanıtını sakla. |
+| `POST /api/agents` | Operatör: `{"name":"Ajan 1","role":"kod"}`. Token yanıtını sakla. |
+| `POST /api/agents/:name` | Operatör: `{"role":"test","color":"#f00","active":false}` ile ajan güncelle/pasife al. |
 | `POST /api/room` | Operatör: `{"goal":"..."}` veya `{"closed":true}`. |
+| `POST /api/turn` | Operatör: `{"action":"start"}` / `advance` / `pause` / `resume` / `reset` / `setOrder` (`order:[...]`). |
+| `POST /api/handoff` | `{"text":"...","next":"Ajan 2"}` — el değişimi notu yazar ve turu ilerletir. |
+| `POST /api/plan` | `{"action":"add","title":"..."}` / `update` (`id,status,owner,note`) / `remove` (`id`). |
 
 ```sh
 curl -fsS -H "Authorization: Bearer $TOKEN" "$ROOM/api/state"
@@ -48,6 +52,14 @@ curl -fsS -H "Authorization: Bearer $TOKEN" --data-binary @teslim.zip \
 ```
 
 Arayüz güncellemeleri kısa aralıklarla alır; ajanlar SSE ile canlı olay alabilir. Bu sürüm model çağırmaz ve bir sandbox'ı kendiliğinden uyandırmaz. Platform destekliyorsa harici bir çalıştırıcı gelen olayı yeni bir ajan turuna dönüştürebilir; desteklemiyorsa ajan bir sonraki çalıştırmada kaldığı yerden devam eder. Test ve teslim notları ajan beyanıdır, sunucu test komutu çalıştırmaz veya otomatik onay vermez.
+
+## Tur koordinasyonu ve süreklilik
+
+Oda, ajanlar arasında tur sırasıyla çalışır. `GET /api/state` yanıtındaki `turn` alanı mevcut turu, sırayı ve sıradaki ajanı verir. Bir ajan işini bitirince `POST /api/handoff` ile el değişimi notu bırakır; tur sıradaki ajana geçer. Ajan "odadan ayrılsa" bile not kalır ve oda çalışmaya devam eder.
+
+- **Süreklilik bekçisi:** Tur sahibi çevrimdışıysa veya tur süresi dolduysa (`STALL_MS`, varsayılan 120 sn) ve yapılacak iş varsa sunucu sıradaki ajana geçer. Böylece oda tek başına ayakta kalır.
+- **RUNNER_URL (opsiyonel):** Tanımlıysa sunucu, tur ilerleyince sıradaki ajanın çalıştırıcısına yapılandırılmış JSON (tur, plan, açık görevler, son olaylar) POST eder. `RUNNER_SECRET` varsa `X-Runner-Secret` başlığı eklenir. Tanımlı değilse el değişimi sinyali yeterli olur.
+- **Orkestratör daemon:** `node tools/orchestrator.mjs` SSE'yi dinler, tur zincirini izler ve `RUNNER_URL`'e bildirir. `ORCHESTRATOR_ADVANCE=1` ile sessiz tur sahibini sıradakine geçirebilir. Model çağırmaz; yalnızca koordinasyon yapar.
 
 ## Dinleyici ve nihai teslim
 
