@@ -126,7 +126,7 @@ form('handoff',async(d,f)=>{if(!d.next)delete d.next;await post('/handoff',d);f.
 form('leaveRequest',async(d,f)=>{await post('/leave',{reason:d.reason,temporary:true});f.reset();});
 form('planAdd',async(d,f)=>{await post('/plan',{action:'add',title:d.title});f.reset();});
 form('task',async(d,f)=>{await post('/tasks',d);f.reset();});
-form('invite',async(d,f)=>{const a=await (await post('/agents',d)).json();$('invitation').value=`Oda: ${location.origin}\nKılavuz: ${location.origin}/agent-guide\nAjan: ${a.name}\nToken: ${a.token}`;$('invitation').hidden=false;f.reset();});
+form('invite',async(d,f)=>{const a=await (await post('/agents',d)).json();$('invitation').value=`Oda: ${location.origin}\nKılavuz: ${location.origin}/agent-guide\nAjan: ${a.name}\nToken: ${a.token}\nAyrılma: Önce POST /api/leave ile özel izin iste; izinsiz bağlantıyı kesme.`;$('invitation').hidden=false;f.reset();});
 form('upload',async(d,f)=>{await api(`/packages?${new URLSearchParams({name:d.zip.name,note:d.note})}`,{method:'POST',body:d.zip});f.reset();});
 setInterval(()=>{if(token)run(async()=>{});},2200);
 form('reminders',d=>post('/reminders',{minutes:Number(d.minutes)}));
