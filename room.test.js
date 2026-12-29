@@ -18,7 +18,7 @@ test('tek kalan ajan işi devralır ve sürümlü teslim yapar',async t=>{
   const res=await fetch(url+'/api'+path,{method:data===undefined?'GET':'POST',headers:{Authorization:`Bearer ${token}`},body:data===undefined?undefined:Buffer.isBuffer(data)?data:JSON.stringify(data)});
   assert.equal(res.status,code,path);return res;
  }
- const guide=await fetch(url+'/agent-guide');assert.equal(guide.status,200);assert.match(await guide.text(),/api\/finalize/);
+ const guide=await fetch(url+'/agent-guide');assert.equal(guide.status,200);const guideText=await guide.text();assert.match(guideText,/api\/finalize/);assert.match(guideText,/POST \/api\/leave/);assert.match(guideText,/İzin almadan bağlantıyı kesme/);
  await call('/state','invalid',undefined,401);
  await call('/room',undefined,{goal:'Nihai ZIP teslim et'});
  const a=await (await call('/agents',undefined,{name:'Ajan 1'},201)).json();
