@@ -53,5 +53,13 @@ li button{margin:5px 5px 0 0;padding:5px 9px;font-size:13px}
 .plan{margin-top:18px}
 #handoff{margin-top:14px;border-top:1px dashed var(--line2);padding-top:12px}
 #handoff button{background:#a78bfa;color:#1e1145}
+/* Özel oda asistanı görüşmesi */
+.leave-panel{border-color:#315b63}
+.leave-panel .hint{color:#a7c7c9}
+#leaveRequests{margin-top:12px}
+.leave-request{background:#0d181d;border:1px solid #25434a;border-radius:9px;padding:10px;margin:8px 0}
+.leave-request strong{color:#8de8dc;display:block;margin-bottom:5px}
+.leave-request div{color:#c4d5dc;font-size:13px;margin:4px 0;white-space:pre-wrap}
+#events li.ev-leave{border-left-color:#f59e0b}#events li.ev-leave strong{color:#fbbf24}
 @media(max-width:1100px){main{grid-template-columns:1fr 1fr}.col-mid{grid-column:1/-1;grid-row:1}}
 @media(max-width:640px){body{padding:16px}main{display:block}#login input{width:100%}}

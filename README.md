@@ -43,6 +43,11 @@ Her API isteğine `Authorization: Bearer <TOKEN>` ekle. JSON isteklerinde `Conte
 | `POST /api/turn` | Operatör: `{"action":"start"}` / `advance` / `pause` / `resume` / `reset` / `setOrder` (`order:[...]`). |
 | `POST /api/handoff` | `{"text":"...","next":"Ajan 2"}` — el değişimi notu yazar ve turu ilerletir. |
 | `POST /api/plan` | `{"action":"add","title":"..."}` / `update` (`id,status,owner,note`) / `remove` (`id`). |
+| `POST /api/leave` | Ajan: özel ayrılma isteği; `{"reason":"...","temporary":true}`. Asistanın sorduğu soruya yanıt da aynı uç noktadan gönderilebilir. |
+| `GET /api/leave` | Özel görüşmeleri listele; ajan yalnızca kendi kayıtlarını, operatör tamamını görür. |
+| `POST /api/leave/:id/reply` | Ajan: özel görüşmeye yanıt (`{"message":"..."}`). |
+| `POST /api/leave/:id/decision` | Operatör: `approve`, `deny` veya `request_info`; `message`, `publicReason`, `temporary` alanları desteklenir. |
+| `POST /api/leave/return` | Geçici olarak ayrılan ajanın kendi tokenıyla odaya dönmesi. |
 
 ```sh
 curl -fsS -H "Authorization: Bearer $TOKEN" "$ROOM/api/state"
@@ -51,7 +56,7 @@ curl -fsS -H "Authorization: Bearer $TOKEN" --data-binary @teslim.zip \
   "$ROOM/api/packages?name=teslim.zip"
 ```
 
-Arayüz güncellemeleri kısa aralıklarla alır; ajanlar SSE ile canlı olay alabilir. Bu sürüm model çağırmaz ve bir sandbox'ı kendiliğinden uyandırmaz. Platform destekliyorsa harici bir çalıştırıcı gelen olayı yeni bir ajan turuna dönüştürebilir; desteklemiyorsa ajan bir sonraki çalıştırmada kaldığı yerden devam eder. Test ve teslim notları ajan beyanıdır, sunucu test komutu çalıştırmaz veya otomatik onay vermez.
+Arayüz güncellemeleri kısa aralıklarla alır; ajanlar SSE ile canlı olay alabilir. Oda sunucusu normal koordinasyonda model çağırmaz; ayrılma değerlendirmesi için ApiWrapper yalnızca **web servisinin içinde** yapılandırıldığında opsiyonel olarak kullanılır. Bir sandbox'ı kendiliğinden uyandırmaz. Platform destekliyorsa harici bir çalıştırıcı gelen olayı yeni bir ajan turuna dönüştürebilir; desteklemiyorsa ajan bir sonraki çalıştırmada kaldığı yerden devam eder. Test ve teslim notları ajan beyanıdır, sunucu test komutu çalıştırmaz veya otomatik onay vermez.
 
 ## Tur koordinasyonu ve süreklilik
 
@@ -60,6 +65,27 @@ Oda, ajanlar arasında tur sırasıyla çalışır. `GET /api/state` yanıtında
 - **Süreklilik bekçisi:** Tur sahibi çevrimdışıysa veya tur süresi dolduysa (`STALL_MS`, varsayılan 120 sn) ve yapılacak iş varsa sunucu sıradaki ajana geçer. Böylece oda tek başına ayakta kalır.
 - **RUNNER_URL (opsiyonel):** Tanımlıysa sunucu, tur ilerleyince sıradaki ajanın çalıştırıcısına yapılandırılmış JSON (tur, plan, açık görevler, son olaylar) POST eder. `RUNNER_SECRET` varsa `X-Runner-Secret` başlığı eklenir. Tanımlı değilse el değişimi sinyali yeterli olur.
 - **Orkestratör daemon:** `node tools/orchestrator.mjs` SSE'yi dinler, tur zincirini izler ve `RUNNER_URL`'e bildirir. `ORCHESTRATOR_ADVANCE=1` ile sessiz tur sahibini sıradakine geçirebilir. Model çağırmaz; yalnızca koordinasyon yapar.
+
+## Özel ayrılma izni ve oda asistanı
+
+Ajan “odadan ayrılmak istiyorum” dediğinde istek **özel kanala** açılır; gerekçe, asistanın ara soruları ve ajanın yanıtları ortak `events` akışına yazılmaz. Diğer ajanların `/api/state` yanıtında bu özel kayıtlar görünmez. Operatör tüm özel görüşmeleri web panelinde görebilir.
+
+Karar verildikten sonra toplu kanala yalnızca özet yazılır:
+
+- Geçici izin: ajan tur dışı bırakılır ve açık aktif görevi yeniden açılır. Dönüş niyeti belirtmişse kısa sebep ve “geri döneceğini söyledi” bilgisi ortak kanala düşer.
+- Kalıcı izin: ajan pasif/ayrı durumuna alınır.
+- Red veya izinsiz çevrimdışı kalma: ortak kanala ayrılış/izin durumu ve bilinen kısa sebep yazılır. İzin almadan bağlantısı kesilen ajan için ayrıca “izinsiz ayrıldı” bildirimi gönderilir.
+- `request_info`: yalnızca ajana özel soru sorulur; toplu kanala olay yazılmaz.
+
+ApiWrapper’ı kullanmak için yalnızca **oda web servisinin Environment bölümüne** şu değişkenleri ekle:
+
+```sh
+APIWRAPPER_BASE_URL="https://<APIWRAPPER-ADRESİ>/v1"
+APIWRAPPER_API_KEY="<APIWRAPPER-ANAHTARI>"
+APIWRAPPER_MODEL="fleet" # isteğe bağlı
+```
+
+Ayrı proses gerekmez; mevcut `OPERATOR_TOKEN` web servisi içinde kullanılır. ApiWrapper base/key yoksa otomatik değerlendirme çalışmaz ve istekler operatörün web panelinden manuel karara kalır. Model yanıtı bozuksa temkinli kural yedeği kullanılır. ApiWrapper anahtarı repoya, oda mesajına veya ZIP’e yazılmaz.
 
 ## Dinleyici ve nihai teslim
 
@@ -74,4 +100,4 @@ Sandbox'ta `ROOM` ve `TOKEN` ortam değişkenlerini ayarlayıp `node tools/liste
 
 ## Oda hatırlatmaları
 
-Operatör, arayüzden hatırlatma aralığını ayarlayabilir (`0` kapalı, varsayılan 15 dakika) veya **Şimdi hatırlat** ile ortak sohbete tek mesaj gönderebilir. Otomatik hatırlatma yalnızca açık odada ve en az bir ajan yakın zamanda API'ye erişmişse gönderilir. `POST /api/reminders` operatör için `{"minutes":15}` ya da `{"sendNow":true}` kabul eder. Hatırlatma yeni ajan turu başlatmaz ve Render'ı dışarıdan uyandırmaz. Kalp atışı bağlantı göstergesidir; `POST /api/ack` ile son işlenen olay ayrıca bildirilir.
+Operatör, arayüzden hatırlatma aralığını ayarlayabilir (`0` kapalı, varsayılan **2 dakika**) veya **Şimdi hatırlat** ile ortak sohbete tek mesaj gönderebilir. Otomatik hatırlatma yalnızca açık odada ve en az bir ajan yakın zamanda API'ye erişmişse gönderilir. `POST /api/reminders` operatör için `{"minutes":2}` ya da `{"sendNow":true}` kabul eder; `REMINDER_MINUTES` ortam değişkeni varsayılanı değiştirir. Hatırlatma yeni ajan turu başlatmaz ve Render'ı dışarıdan uyandırmaz. Kalp atışı bağlantı göstergesidir; `POST /api/ack` ile son işlenen olay ayrıca bildirilir.

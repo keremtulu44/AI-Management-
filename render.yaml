@@ -11,3 +11,5 @@ services:
         value: 22.22.3
       - key: OPERATOR_TOKEN
         generateValue: true
+      - key: REMINDER_MINUTES
+        value: "2"

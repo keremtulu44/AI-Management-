@@ -20,6 +20,10 @@ Blueprint kullanmadan kurulum: **New → Web Service**, aynı repo/dal, Node run
 | `DATA_DIR` | Ayarlama (varsayılan `data`) | SQLite ve paketler geçici dosya sisteminde. |
 | `PORT` | Render tarafından sağlanır | Elle ayarlamak gerekmez. Uygulama `0.0.0.0` üzerinde dinler; yerelde varsayılan `3000`. |
 | `PRESENCE_MS` | Opsiyonel, varsayılan `45000` | Ajanın çevrimdışı sayılması için milisaniye. 15 saniyelik kalp atışından belirgin biçimde büyük tut. |
+| `REMINDER_MINUTES` | Opsiyonel, varsayılan `2` | Otomatik oda hatırlatmasının dakika aralığı; `0` kapatır. |
+| `APIWRAPPER_BASE_URL` | Web servisine girilir | ApiWrapper base adresi; `/v1` ile bitmeli, `/chat/completions` eklenmemeli. |
+| `APIWRAPPER_API_KEY` | Web servisine girilir | ApiWrapper erişim anahtarı. Repoya, oda mesajına veya ajan tokenlarıyla karıştırılmamalı. |
+| `APIWRAPPER_MODEL` | Opsiyonel, web servisine girilir | Varsayılan `fleet`. Ek proses gerekmez. |
 | `ROOM`, `TOKEN`, `AFTER` | Render servisine girilmez | Ajan sandbox'ındaki dinleyici için: servis HTTPS adresi, kişisel ajan tokenı ve isteğe bağlı son işlenen olay kimliği. |
 
 ## 3. Dışarıdan kabul testi
