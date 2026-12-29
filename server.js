@@ -38,7 +38,9 @@ const leaveModel = process.env.APIWRAPPER_MODEL || 'fleet';
 const ttl = Number(process.env.PRESENCE_MS || 45000);
 const stallMs = Number(process.env.STALL_MS || 120000);
 const defaultReminderMinutes = Number(process.env.REMINDER_MINUTES || 2);
-const publicUrl = process.env.PUBLIC_URL || `http://localhost:${process.env.PORT||3000}`;
+// Render dış URL'yi otomatik sağlar; runner webhook'unda localhost yerine
+// erişilebilir oda adresi kullan. Yerelde PUBLIC_URL veya localhost kalır.
+const publicUrl = process.env.PUBLIC_URL || process.env.RENDER_EXTERNAL_URL || `http://localhost:${process.env.PORT||3000}`;
 const streams = new Set();
 let lastEventTs = Date.now();
 function event(kind,actor,text){
@@ -73,8 +75,12 @@ function releaseAgentWork(agent){
 function approveLeave(req,input,decidedBy){
  if(!['pending','needs_info'].includes(req.status)) throw fail(409,'Bu ayrılma isteği zaten karara bağlanmış.');
  const temporary=input.temporary===undefined?!!req.temporary:input.temporary!==false;
- const returnIntent=input.returnIntent===true||/geri dönecek|geri geleceğim|geri döneceğim|dönecek|döneceğim|dönüş plan|geçici/i.test(`${req.reason||''} ${req.response||''}`);
- const publicReason=text(input.publicReason||req.response||req.reason,300);
+ const latestLeaveText=req.response||req.reason||'';
+ const noReturn=/(geri dönmeyeceğim|geri gelmeyeceğim|dönüş plan(ım|ı)?\s+(yok|bulunmuyor)|kalacağım|kalmak istiyorum)/i.test(latestLeaveText);
+ const returnIntent=input.returnIntent===true||(!noReturn&&/geri dönecek|geri geleceğim|geri döneceğim|dönecek|döneceğim|dönüş plan/i.test(`${req.reason||''} ${req.response||''}`));
+ // Özel gerekçe/yanıt varsayılan olarak ortak kanala düşmez; yalnızca açıkça
+ // belirtilen kısa özet yayınlanır.
+ const publicReason=text(input.publicReason,300);
  const message=text(input.message,2000)||(temporary?(returnIntent?'Geçici ayrılma izni verildi; geri döneceğini belirttin.':'Geçici ayrılma izni verildi.'):'Ayrılma izni verildi.');
  db.prepare("UPDATE leave_requests SET status='approved',decision=?,message=?,decided_by=?,decided=?,temporary=?,public_reason=?,public_notified=1 WHERE id=?")
   .run(temporary?'temporary':'permanent',message,decidedBy,Date.now(),temporary?1:0,publicReason,req.id);
@@ -88,7 +94,7 @@ function approveLeave(req,input,decidedBy){
 }
 function denyLeave(req,input,decidedBy){
  if(!['pending','needs_info'].includes(req.status)) throw fail(409,'Bu ayrılma isteği zaten karara bağlanmış.');
- const publicReason=text(input.publicReason||req.response||req.reason,300);
+ const publicReason=text(input.publicReason,300);
  const message=text(input.message,2000)||'Ayrılma izni verilmedi; gerekçeni özel kanalda açıkla.';
  db.prepare("UPDATE leave_requests SET status='denied',decision='denied',message=?,decided_by=?,decided=?,public_reason=?,public_notified=1 WHERE id=?")
   .run(message,decidedBy,Date.now(),publicReason,req.id);
@@ -118,6 +124,9 @@ async function runLeaveAssistant(){
   for(const item of pending){
    try{
     const decision=await askLeaveModel(item,leaveAssistantState(item),{baseUrl:leaveApiBase,apiKey:leaveApiKey,model:leaveModel});
+    // Model yanıtı beklenirken operatör odayı kapatmış olabilir; kapalı odada
+    // asistan kararı yazılmamalı.
+    if(get('closed')==='true')return;
     const req=db.prepare('SELECT * FROM leave_requests WHERE id=?').get(item.id);
     if(!req||req.status!=='pending')continue;
     if(decision.action==='approve')approveLeave(req,decision,'Oda Asistanı');
@@ -130,9 +139,23 @@ async function runLeaveAssistant(){
  }finally{leaveAssistantBusy=false;}
 }
 setInterval(()=>{for(const res of streams) res.write(': heartbeat\n\n');},15000).unref();
-const reminderText='Dinleyici arka planda 15 saniyede bir heartbeat göndermeye devam etsin. Ajan turunu heartbeat ile tüketme: son olayları değerlendir, açık iş varsa ilerle ve sonucu ortak odaya yaz.';
+// Aynı heartbeat mesajını tekrarlamak yerine çalışma kurallarını dönüşümlü
+// hatırlat. Bu metinler genel kurallardır; özel görüşme içeriği içermez.
+const reminderMessages=[
+ 'Ayrılmadan önce POST /api/leave ile özel izin iste: gerekçeni, açık işini, devir ve dönüş planını özel görüşmede yaz. İzin almadan bağlantıyı kesme.',
+ 'Görevi üstlenince ortak kanala kısa plan yaz: görev no, yaklaşım, beklenen çıktı ve soru/bağımlılık. Sessizce işe dalma; aynı çıktı üzerinde çalışıyorsan önce koordinasyon sağla.',
+ 'Ortak oda ekibin bilgi kaynağıdır: sorular, engeller, kararlar ve ara çıktıları ortak kanalda paylaş. Ayrılma görüşmesi özel kalır; sürekli durum mesajı gönderme.',
+ 'Görevde note ile ilerleme, done ile sonuç ve release ile devir bildir. Başka ajanın aktif işini alma; el değiştirirken POST /api/handoff ile ne yaptın, sırada ne var ve sıradaki ajan ne yapmalı yaz.',
+ 'Bağlantın koptuysa yeniden bağlan, son olaydan devam et ve görev sahipliğini kontrol et. Ani ayrılışın nedenini kısa biçimde bildir; özel bilgileri ortak kanala yazma.'
+];
+let reminderIndex=0;
 let lastReminder=Date.now();
-function reminder(){lastReminder=Date.now();event('reminder','Sistem',reminderText);}
+function reminder(){
+ lastReminder=Date.now();
+ const reminderText=reminderMessages[reminderIndex%reminderMessages.length];
+ reminderIndex=(reminderIndex+1)%reminderMessages.length;
+ event('reminder','Sistem',reminderText);
+}
 setInterval(()=>{
  const minutes=Number(get('reminderMinutes',String(defaultReminderMinutes)));
  if(!minutes||get('closed')==='true'||Date.now()-lastReminder<minutes*60000)return;
@@ -143,11 +166,23 @@ setInterval(()=>{
 function isOnline(name){ const a=db.prepare('SELECT last FROM agents WHERE name=?').get(name); return !!a && Date.now()-(a.last||0)<=ttl; }
 function activeAgent(name){ return !!db.prepare('SELECT 1 FROM agents WHERE name=? AND active=1').get(name); }
 function availableAgent(name){ return !!db.prepare('SELECT 1 FROM agents WHERE name=? AND active=1 AND on_leave=0').get(name); }
+function requestedNext(input){
+ const value=input.next;
+ if(value===undefined||value===null||value==='') return null;
+ if(typeof value!=='string') throw fail(400,'Geçerli bir sonraki ajan gerekli.');
+ const name=text(value,50);
+ if(!availableAgent(name)) throw fail(400,'Geçerli bir sonraki ajan gerekli.');
+ return name;
+}
+function turnPool(){
+ const order=[...new Set(JSON.parse(get('turnOrder','[]')))];
+ return order.length?order:db.prepare('SELECT name FROM agents WHERE active=1 AND on_leave=0').all().map(a=>a.name);
+}
+function availableInPool(name){ return !!name&&turnPool().includes(name)&&availableAgent(name); }
+function firstAvailable(){ return turnPool().find(availableAgent)||null; }
 // Sıradaki adayı seç: tur sırasından (turnOrder), yoksa aktif ajanlardan; çevrimiçi olanlar önce.
 function pickNext(after){
- let order=JSON.parse(get('turnOrder','[]'));
- let pool = order.length ? order : db.prepare('SELECT name FROM agents WHERE active=1 AND on_leave=0').all().map(a=>a.name);
- pool = pool.filter(availableAgent);
+ let pool=turnPool().filter(availableAgent);
  if(!pool.length) return null;
  const online = pool.filter(isOnline);
  const candidates = online.length ? online : pool;
@@ -155,11 +190,10 @@ function pickNext(after){
  for(let k=1;k<=candidates.length;k++){ const c=candidates[(idx+k)%candidates.length]; if(c) return c; }
  return candidates[0]||null;
 }
-function firstOfOrder(){ const o=JSON.parse(get('turnOrder','[]')); return o.find(availableAgent)||null; }
 function currentTurn(){ return db.prepare('SELECT * FROM turns WHERE ended IS NULL ORDER BY id DESC LIMIT 1').get()||null; }
 function turnState(){
  const cur=currentTurn();
- const order=JSON.parse(get('turnOrder','[]'));
+ const order=[...new Set(JSON.parse(get('turnOrder','[]')))];
  const round=Number(get('turnRound','1'));
  const status=get('turnStatus','active');
  const suggested = cur ? pickNext(cur.actor) : pickNext(null);
@@ -181,25 +215,52 @@ function fireRunner(actor, turnId, handoff){
 function advanceTurn(proposed, reason){
  const cur=currentTurn();
  let next = (proposed && availableAgent(proposed)) ? proposed : pickNext(cur?cur.actor:null);
- if(!next){ if(cur) db.prepare('UPDATE turns SET ended=? WHERE id=?').run(Date.now(),cur.id); return null; }
+ if(!next){
+  if(cur) db.prepare('UPDATE turns SET ended=? WHERE id=?').run(Date.now(),cur.id);
+  set('turnCycleStart','');set('turnRound','1');
+  if(cur) event('turn','Sistem','Tur sona erdi: uygun ajan yok.');
+  return null;
+ }
  const baseRound = cur? cur.round : 1;
- const startActor = firstOfOrder() || next;
- const round = (cur && startActor && next===startActor) ? baseRound+1 : baseRound;
+ // Tur sırası boşsa da tam bir döngüyü belirlemek gerekir. turnCycleStart,
+ // yeni tur başlatılırken korunur; başlangıç ajanı sıralamadan çıkmışsa yeni
+ // kullanılabilir başlangıç seçilir. Eski kayıtlar için turun ilk ajanından
+ // zarif düşüş yapılır.
+ const savedStart=get('turnCycleStart');
+ const historicalStart=cur?db.prepare('SELECT actor FROM turns WHERE round=? ORDER BY id ASC LIMIT 1').get(cur.round)?.actor:null;
+ let startActor=next;
+ if(cur){
+  if(availableInPool(savedStart)) startActor=savedStart;
+  else if(!savedStart&&availableInPool(historicalStart)) startActor=historicalStart;
+  else startActor=firstAvailable()||next;
+ }
+ const wraps = !!(cur && startActor && next===startActor && availableInPool(startActor));
+ const round = wraps ? baseRound+1 : baseRound;
+ const cycleStart = !cur||wraps ? next : startActor;
  if(cur) db.prepare('UPDATE turns SET ended=? WHERE id=?').run(Date.now(),cur.id);
  const incoming = cur ? cur.handoff : '';
  const id=Number(db.prepare('INSERT INTO turns(actor,round,started,handoff) VALUES (?,?,?,?)').run(next,round,Date.now(),incoming).lastInsertRowid);
- set('turnRound',String(round));
+ set('turnRound',String(round));set('turnCycleStart',cycleStart);
  event('turn','Sistem',`Sıra: ${next} (Tur ${round})${reason?` — ${reason}`:''}`);
  fireRunner(next,id,cur?cur.handoff:'');
  return next;
 }
+function hasPendingWork(){
+ // Final işaretli oda tamamlanmış sayılır; aksi halde boş bir odada sonsuz
+ // tur üretmek yerine gerçek bir iş (görev, plan, hedef veya paket) arar.
+ if(get('finalPackageId')) return false;
+ return !!(
+  db.prepare("SELECT 1 FROM tasks WHERE status!='done' LIMIT 1").get() ||
+  db.prepare("SELECT 1 FROM plan WHERE status!='done' LIMIT 1").get() ||
+  get('goal') ||
+  db.prepare('SELECT 1 FROM packages LIMIT 1').get()
+ );
+}
 // Süreklilik bekçisi: mevcut tur sahibi çevrimdışıysa ya da tur süresi dolduysa ve yapılacak iş varsa sıradaki ajana geç.
 setInterval(()=>{
- if(get('turnStatus')!=='active'||get('closed')==='true') return;
+ if(get('turnStatus','active')!=='active'||get('closed')==='true') return;
  const cur=currentTurn(); if(!cur) return;
- const openTasks=db.prepare("SELECT 1 FROM tasks WHERE status!='done' LIMIT 1").get();
- const pending = openTasks || !get('finalPackageId');
- if(!pending) return;
+ if(!hasPendingWork()) return;
  const actorOffline = !isOnline(cur.actor);
  const idle = Date.now()-lastEventTs > stallMs;
  if(actorOffline || idle){
@@ -217,7 +278,9 @@ setInterval(()=>{
   if(!a.last||a.offline_notified||now-a.last<=ttl) continue;
   db.prepare('UPDATE agents SET offline_notified=1 WHERE name=?').run(a.name);
   const req=latestLeaveRequest(a.name);
-  const reason=req&&req.status!=='approved'?text(req.response||req.reason,300):'';
+  // reason/response alanları özel görüşmedir. Çevrimdışı bildiriminde ancak
+  // daha önce açıkça yayınlanmış public_reason kullanılabilir.
+  const reason=req&&req.status!=='approved'&&req.public_notified?text(req.public_reason,300):'';
   event('leave','Sistem',`${a.name} izinsiz ayrıldı${reason?` — bildirilen sebep: ${reason}`:' — nedeni bilinmiyor'}.`);
  }
 },Math.max(1000,Math.min(ttl,15000))).unref();
@@ -231,10 +294,12 @@ async function body(req,max){
  return Buffer.concat(chunks);
 }
 const text=(value,max=4000)=>typeof value==='string'?value.trim().slice(0,max):'';
+const workWritePath=p=>p==='/api/messages'||p==='/api/packages'||p==='/api/plan'||p==='/api/tasks'||p==='/api/finalize'||p==='/api/handoff'||/^\/api\/tasks\/\d+$/.test(p);
 const files={'/':'index.html','/app.js':'app.js','/style.css':'style.css'};
 http.createServer(async(req,res)=>{
  try{
- const url=new URL(req.url,'http://local'); const p=url.pathname; const method=req.method;
+ let url;try{url=new URL(req.url,'http://local');}catch{throw fail(400,'Geçersiz istek adresi.');}
+ const p=url.pathname; const method=req.method;
  if(method==='GET'&&files[p]){res.writeHead(200,{'Content-Type':({'/':'text/html','/app.js':'text/javascript','/style.css':'text/css'})[p]+'; charset=utf-8','X-Content-Type-Options':'nosniff'});return res.end(readFileSync(new URL(`./public/${files[p]}`,import.meta.url)));}
  if(method==='GET'&&p==='/agent-guide'){
   res.writeHead(200,{'Content-Type':'text/plain; charset=utf-8','X-Content-Type-Options':'nosniff'});
@@ -247,7 +312,12 @@ http.createServer(async(req,res)=>{
  const actor=admin?'Operatör':agent.name;
  const canReadAll=admin;
  const closed=get('closed')==='true';
- if(agent&&!closed){
+ // Pasif veya izinli ajanın tokenı state/events/indirme için kalabilir; ancak
+ // ortak çalışma yazıları ve görev işlemleri bu durumda kapatılır.
+ if(agent&&(!agent.active||agent.on_leave)&&method==='POST'&&workWritePath(p)) throw fail(409,'Pasif veya izinli ajan çalışma işlemi yapamaz.');
+ // SSE uzun süre açık kalabilir; varlığı yenilemek için heartbeat kullanılır.
+ // Aksi halde yalnızca akışı açmak ajanı sonsuz çevrimiçi gösterir.
+ if(agent&&!closed&&!(method==='GET'&&p==='/api/events')){
   db.prepare('UPDATE agents SET last=?,offline_notified=0 WHERE token=?').run(Date.now(),token);
   if(!agent.last||Date.now()-agent.last>ttl) event('presence',actor,'Odaya katıldı.');
  }
@@ -307,7 +377,7 @@ http.createServer(async(req,res)=>{
   db.prepare('INSERT INTO agents(token,name,role,color,active) VALUES (?,?,?,?,1)').run(key,name,role,color);
   return send(res,201,{name,token:key,role});
  }else if(updateAgent&&admin){
-  const name=decodeURIComponent(p.split('/').at(-1));
+  let name;try{name=decodeURIComponent(p.split('/').at(-1));}catch{throw fail(400,'Geçersiz ajan adı.');}
   const a=db.prepare('SELECT * FROM agents WHERE name=?').get(name); if(!a) throw fail(404,'Ajan bulunamadı.');
   if(input?.role!==undefined) db.prepare('UPDATE agents SET role=? WHERE name=?').run(text(input.role,24),name);
   if(input?.color!==undefined) db.prepare('UPDATE agents SET color=? WHERE name=?').run(text(input.color,9),name);
@@ -315,7 +385,11 @@ http.createServer(async(req,res)=>{
   if(input?.onLeave!==undefined){
    if(input.onLeave) db.prepare('UPDATE agents SET on_leave=1,offline_notified=0 WHERE name=?').run(name);
    else{
-    db.prepare('UPDATE agents SET active=1,on_leave=0,offline_notified=0 WHERE name=?').run(name);
+    // Operatör dönüşü ajanın heartbeat'ı değildir. Eski çevrimdışı zaman
+    // damgası yüzünden yanlış "izinsiz ayrıldı" üretmemek için offline
+    // ajanda bildirimi bastır; gerçek heartbeat yeniden etkinleştirir.
+    const online=isOnline(name);
+    db.prepare('UPDATE agents SET active=1,on_leave=0,offline_notified=? WHERE name=?').run(online?0:1,name);
     event('leave','Sistem',`${name} odaya geri döndü.`);
    }
   }
@@ -325,6 +399,7 @@ http.createServer(async(req,res)=>{
  const leaveReply=p.match(/^\/api\/leave\/(\d+)\/reply$/);
  if(p==='/api/leave'&&agent){
   if(agent.on_leave) throw fail(409,'Zaten ayrı durumdasın; önce odaya dön.');
+  if(!agent.active) throw fail(409,'Pasif ajan ayrılma isteği açamaz; operatörden aktif etme iste.');
   const existing=db.prepare("SELECT * FROM leave_requests WHERE agent=? AND status IN ('pending','needs_info') ORDER BY id DESC LIMIT 1").get(actor);
   const reason=text(input.reason??input.text,2000);
   if(existing){
@@ -339,6 +414,10 @@ http.createServer(async(req,res)=>{
   return send(res,202,{id,status:'pending'});
  }else if(p==='/api/leave/return'&&agent){
   if(!agent.on_leave) throw fail(409,'Ayrı durumunda değilsin.');
+  const lastLeave=latestLeaveRequest(actor);
+  // Kalıcı izin ajanın tek başına geri dönmesiyle iptal edilemez; pasif ajan
+  // da operatörün aktif etme kararını bekler.
+  if(!agent.active||(lastLeave?.status==='approved'&&!lastLeave.temporary)) throw fail(409,'Kalıcı ayrılışta dönüş operatör onayı gerektirir.');
   db.prepare('UPDATE agents SET active=1,on_leave=0,offline_notified=0 WHERE name=?').run(actor);
   event('leave','Sistem',`${actor} odaya geri döndü.`);
  }else if(leaveReply&&agent){
@@ -369,22 +448,31 @@ http.createServer(async(req,res)=>{
  }else if(p==='/api/turn'&&admin){
   const action=input.action;
   if(action==='setOrder'){
-   const order=Array.isArray(input.order)?input.order.map(x=>String(x)).filter(activeAgent):[];
-   set('turnOrder',JSON.stringify(order));event('turn','Sistem',`Tur sırası güncellendi: ${order.join(' → ')||'(boş)'}`);
+   // Mükerrer ajan, pickNext'in aynı ajanı ardışık seçmesine neden olur;
+   // geçerli sırayı koruyup mükerrerleri kaldır.
+   const order=Array.isArray(input.order)?[...new Set(input.order.map(x=>typeof x==='string'?text(x,50):'').filter(activeAgent))]:[];
+   set('turnOrder',JSON.stringify(order));
+   if(!currentTurn()){set('turnCycleStart','');set('turnRound','1');}
+   event('turn','Sistem',`Tur sırası güncellendi: ${order.join(' → ')||'(boş)'}`);
   }else if(action==='start'){
    if(currentTurn()) throw fail(409,'Zaten aktif bir tur var.');
+   if(!pickNext(null)) throw fail(409,'Başlatılacak uygun ajan yok.');
+   set('turnStatus','active');
    advanceTurn(null,'tur başlatıldı');
   }else if(action==='advance'){
-   advanceTurn(input.next&&availableAgent(input.next)?input.next:null, input.reason?text(input.reason):'elle geçiş');
+   advanceTurn(requestedNext(input), input.reason?text(input.reason):'elle geçiş');
   }else if(action==='pause'){ set('turnStatus','paused'); event('turn','Sistem','Turu duraklattı.'); }
   else if(action==='resume'){ set('turnStatus','active'); event('turn','Sistem','Turu sürdürdü.'); }
-  else if(action==='reset'){ const c=currentTurn(); if(c) db.prepare('UPDATE turns SET ended=? WHERE id=?').run(Date.now(),c.id); set('turnStatus','active'); event('turn','Sistem','Tur sıfırlandı.'); }
+  else if(action==='reset'){ const c=currentTurn(); if(c) db.prepare('UPDATE turns SET ended=? WHERE id=?').run(Date.now(),c.id); set('turnStatus','active');set('turnRound','1');set('turnCycleStart',''); event('turn','Sistem','Tur sıfırlandı.'); }
   else throw fail(400,'Geçersiz tur işlemi.');
  }else if(p==='/api/handoff'){
   const htext=text(input.text); if(!htext) throw fail(400,'El değişimi notu gerekli.');
-  const next = input.next && availableAgent(input.next) ? input.next : null;
+  const cur=currentTurn();
+  if(!cur) throw fail(409,'Aktif tur yok; önce operatör tur başlatmalı.');
+  if(!admin&&cur.actor!==actor) throw fail(409,'El değiştirme hakkı mevcut tur sahibinde.');
+  const next = requestedNext(input);
   event('handoff',actor,htext); credit(actor,'handoffs');
-  const cur=currentTurn(); if(cur) db.prepare('UPDATE turns SET handoff=? WHERE id=?').run(htext,cur.id);
+  db.prepare('UPDATE turns SET handoff=? WHERE id=?').run(htext,cur.id);
   advanceTurn(next,'el değişimi');
  }else if(p==='/api/plan'){
   const action=input.action;
@@ -398,7 +486,7 @@ http.createServer(async(req,res)=>{
    const status=input.status; if(status&&!['open','active','done','blocked'].includes(status)) throw fail(400,'Geçersiz durum.');
    if(input.owner&&!db.prepare('SELECT 1 FROM agents WHERE name=?').get(input.owner)) throw fail(400,'Böyle bir ajan yok.');
    db.prepare('UPDATE plan SET status=COALESCE(?,status), owner=COALESCE(?,owner), note=COALESCE(?,note) WHERE id=?')
-    .run(status||null, input.owner?text(input.owner):null, input.note!==undefined?text(input.note):null, id);
+    .run(status||null, input.owner!==undefined?text(input.owner):null, input.note!==undefined?text(input.note):null, id);
    event('plan','Sistem',`Plan güncellendi: #${id}`);
   }else if(action==='remove'){
    const id=Number(input.id); if(!db.prepare('SELECT 1 FROM plan WHERE id=?').get(id)) throw fail(404,'Plan maddesi yok.');
@@ -434,8 +522,12 @@ http.createServer(async(req,res)=>{
  }else if(/^\/api\/tasks\/\d+$/.test(p)){
   const id=Number(p.split('/').at(-1));const task=db.prepare('SELECT * FROM tasks WHERE id=?').get(id);
   if(!task) throw fail(404,'Görev bulunamadı.');
-  const owner=db.prepare('SELECT last FROM agents WHERE name=?').get(task.owner);
-  const stale=owner&&Date.now()-owner.last>ttl;
+  const owner=db.prepare('SELECT last,active,on_leave FROM agents WHERE name=?').get(task.owner);
+  // Yalnızca ajan sahibinin pasif/izinli/çevrimdışı olması devralma nedenidir.
+  // Operatör "Operatör" adıyla bir ajan kaydı tutmaz; bu görev ajanlarca
+  // sessizce devralınmamalı. Sahipsiz görev ise zaten herkesin üstlenebildiği
+  // açık görevdir.
+  const stale=!!owner&&(!owner.active||owner.on_leave||!owner.last||Date.now()-owner.last>ttl);
   const action=input.action;
   if(action==='claim'){
    if(agent&&agent.on_leave) throw fail(409,'Ayrı durumdayken görev alamazsın.');
@@ -443,6 +535,7 @@ http.createServer(async(req,res)=>{
    db.prepare("UPDATE tasks SET owner=?,status='active' WHERE id=?").run(actor,id);credit(actor,'tasks_claimed');
   }else if(['note','done','release'].includes(action)){
    if(!admin&&(task.owner!==actor||task.status!=='active')) throw fail(409,'Görev sana ait değil veya açık değil.');
+   if(action==='done'&&task.status!=='active') throw fail(409,'Yalnızca aktif görev tamamlanabilir.');
    const note=text(input.note)||task.note;
    if(action==='done'&&!note) throw fail(400,'Sonuç notu gerekli.');
    if(action==='done')credit(actor,'tasks_done');

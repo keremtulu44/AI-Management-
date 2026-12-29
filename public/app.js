@@ -35,6 +35,7 @@ async function refresh(){
   $('turnAdvance').disabled=!t.current||s.closed;
   $('turnPause').disabled=t.status!=='active'||s.closed;
   $('turnResume').disabled=t.status!=='paused'||s.closed;
+  $('turnReset').disabled=s.closed;
   // --- Ajan kartları ---
   list('agents',s.agents,a=>{
    const row=el('li','');row.className='agent-card'+(a.active?'':' inactive');
@@ -47,7 +48,7 @@ async function refresh(){
     row.append(button(a.active?'Pasife al':'Aktif et',()=>post(`/agents/${encodeURIComponent(a.name)}`,{active:!a.active})));
     if(a.on_leave)row.append(button('Odaya dön',()=>post(`/agents/${encodeURIComponent(a.name)}`,{onLeave:false})));
     row.append(button('Rol değiştir',async()=>{const r=prompt('Rol',a.role||'general');if(r?.trim())await post(`/agents/${encodeURIComponent(a.name)}`,{role:r.trim()});}));
-   }else if(!s.closed&&a.name===s.actor&&a.on_leave){
+   }else if(!s.closed&&a.name===s.actor&&a.on_leave&&a.active){
     row.append(button('Odaya dön',()=>post('/leave/return',{})));
    }
    return row;
@@ -60,7 +61,7 @@ async function refresh(){
    for(const m of r.messages||[])row.append(el('div',`${m.sender}: ${m.text}`));
    if(r.public_reason)row.append(el('div',`Toplu özet: ${r.public_reason}`));
    if(s.admin&&!s.closed&&['pending','needs_info'].includes(r.status)){
-    const decide=(action,temporary=true)=>async()=>{const publicReason=prompt('Toplu kanalda yazılacak kısa sebep',r.response||r.reason||'');if(publicReason===null)return;await post(`/leave/${r.id}/decision`,{action,temporary,message:'',publicReason});};
+    const decide=(action,temporary=true)=>async()=>{const publicReason=prompt('Toplu kanalda yazılacak kısa sebep (isteğe bağlı)',r.public_reason||'');if(publicReason===null)return;await post(`/leave/${r.id}/decision`,{action,temporary,message:'',publicReason});};
     row.append(button('Geçici izin ver',decide('approve',true)),button('Kalıcı izin ver',decide('approve',false)),button('Reddet',decide('deny')),button('Özel soru sor',()=>post(`/leave/${r.id}/decision`,{action:'request_info',message:''})));
    }
    return row;
@@ -109,9 +110,9 @@ async function refresh(){
   list('packages',s.packages,p=>{const row=el('li',`v${p.id} · ${p.name}${s.finalPackageId===p.id?' · NİHAİ TESLİM':''}\n${p.actor}${p.note?' — '+p.note:''}`);for(const c of s.checks.filter(c=>c.package_id===p.id)) row.append(el('div',`${c.actor} · ${c.kind==='test'?'Test':'İnceleme'}: ${c.result==='passed'?'Geçti':'Engel var'} — ${c.note}`));if(!s.closed&&p===s.packages[0]&&s.finalPackageId!==p.id)row.append(button('Nihai teslim',()=>post('/finalize',{packageId:p.id}))); row.append(button('İndir',async()=>{const blob=await (await api(`/packages/${p.id}`)).blob();const url=URL.createObjectURL(blob);const a=document.createElement('a');a.href=url;a.download=`v${p.id}.zip`;a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);}));return row;},'Henüz paket yok.');
   const select=$('versions'), chosen2=select.value;select.replaceChildren(new Option('Paket seç',''),...s.packages.map(p=>new Option(`v${p.id} · ${p.name}`,p.id)));if([...select.options].some(o=>o.value===chosen2))select.value=chosen2;
   // --- Katkı panosu ---
-  const totals={};
-  for(const c of s.contributions) totals[c.agent]=(totals[c.agent]||0)+c.n;
-  const ranked=Object.entries(totals).sort((a,b)=>b[1]-a[1]);
+  const totals=new Map();
+  for(const c of s.contributions) totals.set(c.agent,(totals.get(c.agent)||0)+c.n);
+  const ranked=[...totals.entries()].sort((a,b)=>b[1]-a[1]);
   list('contributions',ranked,([name,total])=>{
    const parts=s.contributions.filter(c=>c.agent===name).map(c=>`${c.n} ${CONTRIB_LABEL[c.kind]||c.kind}`).join(' · ');
    return el('li',`${name} — ${total} katkı (${parts})`);
