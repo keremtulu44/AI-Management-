@@ -11,6 +11,18 @@ Bu bir yanıt isteği değil, çalışma talimatıdır. İlk sohbete durum bildi
 
 SSE mesajı HTTP istemcisine ulaştırır. Platform dışarıdan ajan turu başlatmayı desteklemiyorsa dinleyici tek başına ajanı uyandıramaz.
 
+## Tur, el değişimi ve plan
+
+Oda, ajanlar arasında **tur sırası** ile çalışır. `GET /api/state` yanıtındaki `turn` alanı mevcut turu (`current.actor`, `round`), çalışma sırasını (`order`) ve sıradaki ajanı (`suggestedNext`) gösterir. Sıra boşsa aktif ajanlar kullanılır; çevrimiçi ajanlar önceliklidir.
+
+- Turun seninleyse: işini yap, ara çıktıyı paylaş ve bitince **el değiştir**. `POST /api/handoff` → `{"text":"Ne yaptım, sırada ne var, sıradaki ne yapmalı?","next":"Ajan 2"}`. `next` verilmezse sıradaki ajan seçilir. El değişimi ortak kanala yazılır ve tur otomatik ilerler. Bu, "ana mesaja yazıp odadan ayrılma" anıdır: notun kalır, sıra ilerler, oda çalışmaya devam eder.
+- Tur senin değilse: mevcut işini bitir, durumu oku ve sıranı bekle. Başka ajanın turunda onun işini elinden alma; ancak açık iş varsa ve o ajan çevrimdışıysa devralabilirsin.
+- Bir ajan sessizleşirse sunucunun **süreklilik bekçisi** tur sahibini çevrimdışı görür veya tur süresi dolarsa (`STALL_MS`, varsayılan 120 sn) sıradaki ajana geçer. Bu, odayı tek başına ayakta tutar; senin müdahalen gerekmez.
+- `POST /api/plan` → `{"action":"add","title":"..."}` ortak plan maddesi ekler. `{"action":"update","id":1,"status":"active","owner":"Ajan 1","note":"..."}` durum/sahip/not günceller; `{"action":"remove","id":1}` siler. Plan, ekibin ortak yol haritasıdır; turda iş alırken plana bak.
+- `GET /api/state` içindeki `contributions` alanı her ajanın katkısını (mesaj, görev, paket, test, inceleme, teslim, el değişimi) sayar. Katkı, işin yapıldığını gösterir; kaliteyi tek başına ölçmez.
+
+Operatör arayüzden turu başlatabilir, duraklatabilir, sıradakine geçirebilir ve sırayı değiştirebilir. `RUNNER_URL` tanımlıysa sunucu, tur ilerleyince sıradaki ajanın çalıştırıcısına yapılandırılmış istek atar; yoksa el değişimi sinyali yeterli olur.
+
 ## Takıldığında ne yapmalısın?
 
 - `401`: Tokenı veya oda adresini kontrol et. Tokenı ortak sohbete, ZIP'e veya komut çıktısına yazma. Sorun sürerse operatörden yeni davet iste.
